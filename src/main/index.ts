@@ -7,7 +7,8 @@ import {
   shell
 } from 'electron'
 import { join, extname } from 'node:path'
-import { existsSync, readFileSync, rmSync } from 'node:fs'
+import { createReadStream, existsSync, rmSync, statSync } from 'node:fs'
+import { Readable } from 'node:stream'
 import type { ChatRequest, ImportResult, KnowledgeCardDraft } from '../shared/types'
 import type { IpcMainInvokeEvent } from 'electron'
 import { ZhijiDatabase } from './database'
@@ -39,11 +40,14 @@ const mimeForPath = (path: string): string => {
       '.jpg': 'image/jpeg',
       '.jpeg': 'image/jpeg',
       '.webp': 'image/webp',
+      '.avif': 'image/avif',
       '.gif': 'image/gif',
       '.svg': 'image/svg+xml',
       '.pdf': 'application/pdf',
       '.html': 'text/html; charset=utf-8',
-      '.txt': 'text/plain; charset=utf-8'
+      '.txt': 'text/plain; charset=utf-8',
+      '.mp4': 'video/mp4',
+      '.webm': 'video/webm'
     }[extension] ?? 'application/octet-stream'
   )
 }
@@ -116,13 +120,28 @@ const registerProtocol = (): void => {
     const [, sourceId, ...parts] = url.pathname.split('/')
     const assetPath = sources.resolveAsset(sourceId, parts.join('/'))
     if (!assetPath) return new Response('Not found', { status: 404 })
-    return new Response(readFileSync(assetPath), {
-      status: 200,
-      headers: {
-        'content-type': mimeForPath(assetPath),
-        'cache-control': 'private, max-age=3600'
+    const size = statSync(assetPath).size
+    const range = request.headers.get('range')?.match(/^bytes=(\d*)-(\d*)$/)
+    const headers: Record<string, string> = {
+      'content-type': mimeForPath(assetPath),
+      'cache-control': 'private, max-age=3600',
+      'accept-ranges': 'bytes'
+    }
+    if (range) {
+      const start = range[1] ? Number(range[1]) : 0
+      const end = range[2] ? Math.min(Number(range[2]), size - 1) : size - 1
+      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start || start >= size) {
+        return new Response(null, { status: 416, headers: { 'content-range': `bytes */${size}` } })
       }
-    })
+      headers['content-range'] = `bytes ${start}-${end}/${size}`
+      headers['content-length'] = String(end - start + 1)
+      return new Response(Readable.toWeb(createReadStream(assetPath, { start, end })) as ReadableStream, {
+        status: 206,
+        headers
+      })
+    }
+    headers['content-length'] = String(size)
+    return new Response(Readable.toWeb(createReadStream(assetPath)) as ReadableStream, { status: 200, headers })
   })
 }
 

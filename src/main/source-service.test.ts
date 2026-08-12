@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('electron', () => ({ app: { getPath: () => tmpdir() } }))
 
-import { extractXiaohongshuNoteFromHtml, platformFromUrl } from './source-service'
+import { extractDouyinVideoFromHtml, extractXiaohongshuNoteFromHtml, platformFromUrl } from './source-service'
 import { SourceService } from './source-service'
 import { ZhijiDatabase } from './database'
 
@@ -31,6 +31,98 @@ describe('source platform detection', () => {
     const result = service.createWebSource('用户发布了一篇小红书笔记，快来看吧！ https://xhslink.com/a/abc123 复制后打开小红书')
     expect(result.source.url).toBe('https://xhslink.com/a/abc123')
     expect(result.source.platform).toBe('xiaohongshu')
+    database.close()
+  })
+
+  it('accepts the full share text copied from Douyin', () => {
+    const root = mkdtempSync(join(tmpdir(), 'zhiji-douyin-share-'))
+    directories.push(root)
+    const database = new ZhijiDatabase(join(root, 'test.sqlite'))
+    const service = new SourceService(database, { available: () => false } as never, join(root, 'sources'))
+    const result = service.createWebSource('7.21 复制打开抖音，看看【知识博主的作品】MTP 是什么 https://v.douyin.com/abc123/ 03/15')
+    expect(result.source.url).toBe('https://v.douyin.com/abc123/')
+    expect(result.source.platform).toBe('douyin')
+    database.close()
+  })
+})
+
+describe('Douyin video extraction', () => {
+  it('extracts description, author, cover, video, publish time, and captions', () => {
+    const state = {
+      aweme_detail: {
+        aweme_id: '123456789',
+        desc: '用一分钟讲清楚 MTP #机器学习 #推理优化',
+        create_time: 1710000000,
+        author: { nickname: '系统知识站' },
+        video: {
+          cover: { url_list: ['https://p3.douyinpic.com/cover.jpg'] },
+          play_addr: { url_list: ['https://v3.douyinvod.com/video.mp4'] }
+        },
+        subtitle_list: [{ text: 'MTP 是多 Token 预测。' }, { text: '它可以提高推理阶段的并行度。' }]
+      }
+    }
+    const html = `<!doctype html><html><head><meta property="og:title" content="抖音视频"></head><body><script id="RENDER_DATA">${encodeURIComponent(JSON.stringify(state))}</script></body></html>`
+    const note = extractDouyinVideoFromHtml(html, 'https://www.douyin.com/video/123456789')
+    expect(note).toMatchObject({
+      title: '抖音视频',
+      author: '系统知识站',
+      description: '用一分钟讲清楚 MTP #机器学习 #推理优化',
+      publishedAt: '2024-03-09T16:00:00.000Z',
+      coverUrl: 'https://p3.douyinpic.com/cover.jpg',
+      videoUrl: 'https://v3.douyinvod.com/video.mp4'
+    })
+    expect(note.subtitles).toContain('MTP 是多 Token 预测')
+  })
+
+  it('archives the video and makes its caption searchable', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'zhiji-douyin-'))
+    directories.push(root)
+    const database = new ZhijiDatabase(join(root, 'test.sqlite'))
+    const service = new SourceService(database, { available: () => false } as never, join(root, 'sources'))
+    const imported = service.createWebSource('https://www.douyin.com/video/123456789')
+    const state = {
+      awemeDetail: {
+        awemeId: '123456789',
+        desc: 'MTP 推理解码知识 #机器学习',
+        createTime: 1710000000000,
+        author: { nickname: '推理研究所' },
+        video: {
+          cover: { urlList: ['https://cover.localhost/cover.jpg'] },
+          playAddr: { urlList: ['https://video.localhost/video.mp4'] }
+        },
+        caption: { text: 'MTP 允许一次预测多个后续 Token。' }
+      }
+    }
+    const html = `<!doctype html><html><body><script>${JSON.stringify(state)}</script></body></html>`
+    const contents = {
+      savePage: vi.fn(async (path: string) => {
+        await import('node:fs/promises').then((fs) => fs.writeFile(path, html, 'utf8'))
+      }),
+      capturePage: vi.fn(async () => ({ toPNG: () => Buffer.from('png') })),
+      debugger: {
+        isAttached: () => false,
+        attach: vi.fn(() => { throw new Error('Use capturePage fallback') }),
+        detach: vi.fn(),
+        sendCommand: vi.fn()
+      },
+      executeJavaScriptInIsolatedWorld: vi.fn(async () => html),
+      getURL: () => imported.source.url,
+      session: {
+        fetch: vi.fn(async (url: string) =>
+          new Response(Buffer.from(`binary:${url}`), {
+            status: 200,
+            headers: { 'content-type': url.includes('video') ? 'video/mp4' : 'image/jpeg' }
+          })
+        )
+      }
+    }
+    const archived = await service.archiveWebSource(imported.source.id, contents as never)
+    expect(archived).toMatchObject({ title: 'MTP 推理解码知识 #机器学习', author: '推理研究所', status: 'ready' })
+    expect(archived.html).toContain(`zhiji-asset://source/${imported.source.id}/media/video.mp4`)
+    expect(archived.html).toContain('页面字幕')
+    expect(archived.content).toContain('MTP 允许一次预测多个后续 Token')
+    expect(readFileSync(join(root, 'sources', imported.source.id, 'media', 'video.mp4'), 'utf8')).toContain('video.localhost')
+    expect(database.search('MTP')).toEqual(expect.arrayContaining([expect.objectContaining({ id: imported.source.id })]))
     database.close()
   })
 })

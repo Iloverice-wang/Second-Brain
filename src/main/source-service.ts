@@ -5,11 +5,15 @@ import { JSDOM } from 'jsdom'
 import sanitizeHtml from 'sanitize-html'
 import {
   copyFileSync,
+  createWriteStream,
   existsSync,
   mkdirSync,
   readFileSync,
+  renameSync,
+  unlinkSync,
   writeFileSync
 } from 'node:fs'
+import { once } from 'node:events'
 import { basename, extname, join, relative, resolve, sep } from 'node:path'
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs'
 import type { ImportResult, Source, SourceDetail, SourcePlatform } from '../shared/types'
@@ -22,6 +26,16 @@ export interface XiaohongshuNote {
   description: string
   publishedAt: string | null
   imageUrls: string[]
+}
+
+export interface DouyinVideoNote {
+  title: string
+  author: string | null
+  description: string
+  publishedAt: string | null
+  coverUrl: string | null
+  videoUrl: string | null
+  subtitles: string
 }
 
 type JsonRecord = Record<string, unknown>
@@ -78,6 +92,49 @@ const imageUrlsFromRecord = (record: JsonRecord | null): string[] => {
     }
   }
   return urls
+}
+
+const urlsFromValue = (value: unknown, depth = 0): string[] => {
+  if (depth > 5 || value === null || value === undefined) return []
+  if (typeof value === 'string') return /^https?:\/\//i.test(value) ? [value.replaceAll('&amp;', '&')] : []
+  if (Array.isArray(value)) return value.flatMap((item) => urlsFromValue(item, depth + 1))
+  const record = recordValue(value)
+  if (!record) return []
+  const preferred = ['urlList', 'url_list', 'uri', 'url', 'src', 'playAddr', 'play_addr', 'downloadAddr', 'download_addr']
+  const urls = preferred.flatMap((key) => urlsFromValue(record[key], depth + 1))
+  return urls.length ? urls : Object.values(record).flatMap((item) => urlsFromValue(item, depth + 1))
+}
+
+const findBestDouyinRecord = (roots: unknown[]): JsonRecord | null => {
+  let best: { record: JsonRecord; score: number } | null = null
+  const seen = new Set<object>()
+  let visited = 0
+  const visit = (value: unknown): void => {
+    if (!value || typeof value !== 'object' || seen.has(value as object) || visited > 80_000) return
+    seen.add(value as object)
+    visited += 1
+    if (Array.isArray(value)) {
+      value.forEach(visit)
+      return
+    }
+    const record = value as JsonRecord
+    const description = firstText(record, ['desc', 'description', 'title', 'content'])
+    const author = recordValue(record.author) || recordValue(record.user)
+    const video = recordValue(record.video) || recordValue(record.videoInfo) || recordValue(record.video_info)
+    const playUrls = urlsFromValue(video?.playAddr ?? video?.play_addr ?? record.playAddr ?? record.play_addr)
+    const coverUrls = urlsFromValue(video?.cover ?? video?.originCover ?? record.cover)
+    const score =
+      (record.awemeId || record.aweme_id || record.itemId || record.item_id ? 10 : 0) +
+      (description ? 8 : 0) +
+      (author ? 5 : 0) +
+      (playUrls.length ? 15 : 0) +
+      (coverUrls.length ? 4 : 0) +
+      (video ? 6 : 0)
+    if (score > (best?.score ?? 0)) best = { record, score }
+    Object.values(record).forEach(visit)
+  }
+  roots.forEach(visit)
+  return best ? (best as { record: JsonRecord; score: number }).record : null
 }
 
 const parseEmbeddedJson = (text: string): unknown[] => {
@@ -227,6 +284,113 @@ const isAllowedXiaohongshuImageUrl = (value: string): boolean => {
   }
 }
 
+export const extractDouyinVideoFromHtml = (html: string, pageUrl: string): DouyinVideoNote => {
+  const dom = new JSDOM(html, { url: pageUrl })
+  const document = dom.window.document
+  const roots: unknown[] = []
+  document.querySelectorAll('script').forEach((script) => {
+    const text = script.textContent ?? ''
+    roots.push(...parseEmbeddedJson(text))
+    const id = script.id || ''
+    if (/RENDER_DATA|SIGI_STATE|ROUTER_DATA|SSR_HYDRATED_DATA/i.test(id)) {
+      for (const candidate of [text, (() => { try { return decodeURIComponent(text) } catch { return '' } })()]) {
+        try {
+          roots.push(JSON.parse(candidate))
+        } catch {
+          // Continue with other embedded state blocks and DOM metadata.
+        }
+      }
+    }
+  })
+  const best = findBestDouyinRecord(roots)
+  const meta = (property: string): string =>
+    document.querySelector<HTMLMetaElement>(`meta[property="${property}"], meta[name="${property}"]`)?.content?.trim() ?? ''
+  const authorRecord = recordValue(best?.author) || recordValue(best?.user)
+  const videoRecord = recordValue(best?.video) || recordValue(best?.videoInfo) || recordValue(best?.video_info)
+  const description =
+    firstText(best, ['desc', 'description', 'title', 'content']) || meta('og:description') || meta('description')
+  const titleCandidate = meta('og:title') || description || document.title || '抖音视频'
+  const title = titleCandidate.replace(/\s*[-|_]\s*抖音.*$/i, '').trim().slice(0, 120) || '抖音视频'
+  const author =
+    firstText(authorRecord, ['nickname', 'nickName', 'name', 'uniqueId', 'unique_id']) ||
+    meta('article:author') ||
+    null
+  const coverUrls = [
+    ...urlsFromValue(videoRecord?.cover),
+    ...urlsFromValue(videoRecord?.originCover ?? videoRecord?.origin_cover),
+    ...urlsFromValue(videoRecord?.dynamicCover ?? videoRecord?.dynamic_cover),
+    meta('og:image')
+  ].filter(Boolean)
+  const videoUrls = [
+    ...urlsFromValue(videoRecord?.playAddr ?? videoRecord?.play_addr),
+    ...urlsFromValue(videoRecord?.downloadAddr ?? videoRecord?.download_addr),
+    ...urlsFromValue(best?.playAddr ?? best?.play_addr),
+    meta('og:video:url'),
+    meta('og:video')
+  ].filter(Boolean)
+  const subtitles = extractDouyinSubtitles(best)
+  return {
+    title,
+    author,
+    description,
+    publishedAt: normalizePublishedAt(
+      best?.createTime ?? best?.create_time ?? best?.publishTime ?? best?.publish_time ?? meta('article:published_time')
+    ),
+    coverUrl: coverUrls[0] ?? null,
+    videoUrl: videoUrls[0] ?? null,
+    subtitles
+  }
+}
+
+const extractDouyinSubtitles = (record: JsonRecord | null): string => {
+  if (!record) return ''
+  const values: string[] = []
+  const seen = new Set<object>()
+  let visited = 0
+  const visit = (value: unknown, key = ''): void => {
+    if (visited > 20_000 || value === null || value === undefined) return
+    if (typeof value === 'string') {
+      if (/subtitle|caption|utterance|transcript|text/i.test(key) && !/^https?:\/\//i.test(value)) {
+        const text = textValue(value)
+        if (text.length > 1) values.push(text)
+      }
+      return
+    }
+    if (typeof value !== 'object' || seen.has(value as object)) return
+    seen.add(value as object)
+    visited += 1
+    if (Array.isArray(value)) {
+      value.forEach((item) => visit(item, key))
+      return
+    }
+    Object.entries(value as JsonRecord).forEach(([childKey, child]) => visit(child, childKey))
+  }
+  visit(record)
+  return [...new Set(values)].join('\n')
+}
+
+const isAllowedDouyinMediaUrl = (value: string): boolean => {
+  try {
+    const url = new URL(value)
+    const hostname = url.hostname.toLocaleLowerCase()
+    if (process.env.NODE_ENV === 'test' && hostname.endsWith('.localhost')) return true
+    const allowedSuffixes = [
+      '.douyin.com',
+      '.douyinpic.com',
+      '.douyinvod.com',
+      '.douyincdn.com',
+      '.byteimg.com',
+      '.bytecdn.cn',
+      '.bytedance.com',
+      '.bdxiguastatic.com',
+      '.tos-cn-ve-15.com'
+    ]
+    return url.protocol === 'https:' && allowedSuffixes.some((suffix) => hostname === suffix.slice(1) || hostname.endsWith(suffix))
+  } catch {
+    return false
+  }
+}
+
 const countWords = (text: string): number => {
   const chinese = text.match(/[\u3400-\u9FFF]/g)?.length ?? 0
   const other = text.replace(/[\u3400-\u9FFF]/g, ' ').match(/[\p{L}\p{N}_+-]+/gu)?.length ?? 0
@@ -290,7 +454,7 @@ export class SourceService {
         platform === 'xiaohongshu'
           ? '图文笔记会在点击“保存离线版”后提取正文和图片；如页面要求登录，请先在原网页完成登录。'
           : platform === 'douyin'
-            ? '第一版会保留链接和页面快照；如果正文无法提取，请补充截图。'
+            ? '视频会在点击“保存视频”后尝试保存文案、封面、原视频和页面字幕；如页面要求登录，请先完成登录。'
             : undefined
     }
   }
@@ -320,6 +484,19 @@ export class SourceService {
       const pageUrl = contents.getURL() || source.url || 'https://invalid.local/'
       if (source.platform === 'xiaohongshu') {
         return await this.archiveXiaohongshuSource({
+          source,
+          contents,
+          raw,
+          pageUrl,
+          directory,
+          originalPath,
+          articlePath,
+          textPath,
+          screenshotPath
+        })
+      }
+      if (source.platform === 'douyin') {
+        return await this.archiveDouyinSource({
           source,
           contents,
           raw,
@@ -362,6 +539,139 @@ export class SourceService {
       const message = error instanceof Error ? error.message : String(error)
       this.database.updateSource(sourceId, { status: 'failed', error: message })
       throw error
+    }
+  }
+
+  private async archiveDouyinSource(input: {
+    source: Source
+    contents: WebContents
+    raw: string
+    pageUrl: string
+    directory: string
+    originalPath: string
+    articlePath: string
+    textPath: string
+    screenshotPath: string
+  }): Promise<SourceDetail> {
+    const note = extractDouyinVideoFromHtml(input.raw, input.pageUrl)
+    const mediaDirectory = join(input.directory, 'media')
+    mkdirSync(mediaDirectory, { recursive: true })
+    const fetcher: typeof fetch = (url, init) => input.contents.session.fetch(url, init)
+    const coverFilename = note.coverUrl
+      ? await this.downloadDouyinMedia(note.coverUrl, mediaDirectory, 'cover', input.pageUrl, fetcher, 'image')
+      : null
+    const videoFilename = note.videoUrl
+      ? await this.downloadDouyinMedia(note.videoUrl, mediaDirectory, 'video', input.pageUrl, fetcher, 'video')
+      : null
+    const blockedText = `${note.title} ${note.description}`
+    if (/验证码|安全验证|请完成下列验证|登录后查看/i.test(blockedText) && !videoFilename) {
+      throw new Error('当前保存到的是抖音登录或验证页面。请先完成验证并打开目标视频，再点击“保存视频”。')
+    }
+    if (!note.description && !note.author && !coverFilename && !videoFilename) {
+      throw new Error('没有从抖音页面提取到视频信息。请等待视频完整显示；如页面要求登录，请先登录后重新保存。')
+    }
+
+    const topics = [...new Set(note.description.match(/#[^#\s，。！？、]+/g) ?? [])]
+    const transcript = note.subtitles.trim()
+    const paragraphs = [
+      note.description
+        ? `<section><h2>视频文案</h2><p data-source-anchor="0">${this.escapeHtml(note.description).replaceAll('\n', '<br>')}</p></section>`
+        : '',
+      topics.length
+        ? `<section><h2>话题</h2><p>${topics.map((topic) => `<span>${this.escapeHtml(topic)}</span>`).join(' ')}</p></section>`
+        : '',
+      transcript
+        ? `<section><h2>页面字幕</h2>${this.textToHtml(transcript)}</section>`
+        : '<section><h2>视频字幕</h2><p class="source-notice">这个页面没有提供可保存的字幕。视频和文案已保留，可以结合视频向陪读 AI 提问。</p></section>',
+      videoFilename
+        ? `<figure><video controls preload="metadata" poster="${coverFilename ? `zhiji-asset://source/${input.source.id}/media/${coverFilename}` : ''}" src="zhiji-asset://source/${input.source.id}/media/${videoFilename}"></video><figcaption>本地保存的视频</figcaption></figure>`
+        : coverFilename
+          ? `<figure><img src="zhiji-asset://source/${input.source.id}/media/${coverFilename}" alt="${this.escapeHtml(note.title)}封面"><figcaption>视频封面；原视频受平台限制未能下载</figcaption></figure>`
+          : '<p class="source-notice">原视频受平台限制未能下载，已保留原链接和页面快照。</p>'
+    ].filter(Boolean)
+    const articleDocument = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${this.escapeHtml(note.title)}</title></head><body><article>${paragraphs.join('')}</article></body></html>`
+    const indexedText = [
+      note.title,
+      note.author ? `作者：${note.author}` : '',
+      note.description,
+      topics.length ? `话题：${topics.join(' ')}` : '',
+      transcript ? `字幕：\n${transcript}` : ''
+    ].filter(Boolean).join('\n\n')
+    writeFileSync(input.articlePath, articleDocument, 'utf8')
+    writeFileSync(input.textPath, indexedText, 'utf8')
+    this.database.updateSource(input.source.id, {
+      title: note.title,
+      author: note.author,
+      publishedAt: note.publishedAt,
+      archivedHtmlPath: input.articlePath,
+      textPath: input.textPath,
+      screenshotPath: input.screenshotPath,
+      originalPath: input.originalPath,
+      excerpt: note.description.slice(0, 220) || (videoFilename ? '视频已保存到本地' : '已保存视频页面快照'),
+      wordCount: countWords(indexedText),
+      status: 'ready',
+      error: null,
+      content: indexedText
+    })
+    return this.database.getSourceDetail(input.source.id) as SourceDetail
+  }
+
+  private async downloadDouyinMedia(
+    mediaUrl: string,
+    destinationDirectory: string,
+    basenameWithoutExtension: string,
+    referer: string,
+    fetcher: typeof fetch,
+    expected: 'image' | 'video'
+  ): Promise<string | null> {
+    try {
+      if (!isAllowedDouyinMediaUrl(mediaUrl)) return null
+      const response = await fetcher(mediaUrl, {
+        redirect: 'follow',
+        headers: {
+          accept: expected === 'video' ? 'video/mp4,video/*;q=0.9,*/*;q=0.5' : 'image/avif,image/webp,image/*,*/*;q=0.5',
+          referer,
+          'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/130 Safari/537.36'
+        },
+        signal: AbortSignal.timeout(120_000)
+      })
+      if (!response.ok || !response.body) return null
+      const contentLength = Number(response.headers.get('content-length') || 0)
+      const maximumBytes = expected === 'video' ? 500 * 1024 * 1024 : 25 * 1024 * 1024
+      if (contentLength > maximumBytes) return null
+      const type = response.headers.get('content-type')?.split(';')[0].trim().toLocaleLowerCase() ?? ''
+      if (type && !type.startsWith(`${expected}/`) && !(expected === 'video' && type === 'application/octet-stream')) return null
+      const extension = expected === 'video'
+        ? type.includes('webm') ? '.webm' : '.mp4'
+        : ({ 'image/png': '.png', 'image/webp': '.webp', 'image/avif': '.avif', 'image/gif': '.gif' } as Record<string, string>)[type] ?? '.jpg'
+      const filename = `${basenameWithoutExtension}${extension}`
+      const destination = join(destinationDirectory, filename)
+      const partial = `${destination}.partial`
+      const output = createWriteStream(partial, { flags: 'w', mode: 0o600 })
+      let total = 0
+      const reader = response.body.getReader()
+      try {
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          total += value.byteLength
+          if (total > maximumBytes) {
+            await reader.cancel()
+            throw new Error('媒体文件超过本地归档大小限制')
+          }
+          if (!output.write(Buffer.from(value))) await once(output, 'drain')
+        }
+        output.end()
+        await once(output, 'finish')
+        renameSync(partial, destination)
+        return filename
+      } catch {
+        output.destroy()
+        if (existsSync(partial)) unlinkSync(partial)
+        return null
+      }
+    } catch {
+      return null
     }
   }
 

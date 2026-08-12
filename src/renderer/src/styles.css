@@ -1505,6 +1505,15 @@ kbd {
   text-align: center;
 }
 
+.reader-article .source-notice {
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  color: var(--ink-muted);
+  background: var(--canvas-deep);
+  font-size: 12px;
+}
+
 .reader-article pre {
   overflow: auto;
   padding: 16px;
