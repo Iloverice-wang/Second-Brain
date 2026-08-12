@@ -156,7 +156,7 @@ export function HomeView({ onOpenSource, onOpenCard, onOpenLibrary, onReview, no
                 onKeyDown={(event) => {
                   if (event.key === 'Enter') void importUrl()
                 }}
-                placeholder="粘贴微信公众号或网页链接"
+                placeholder="粘贴微信公众号、小红书分享文字或网页链接"
                 aria-label="信息源链接"
               />
               <button className="button primary compact" onClick={() => void importUrl()} disabled={importing || !url.trim()}>

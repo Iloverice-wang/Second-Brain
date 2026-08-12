@@ -1488,6 +1488,23 @@ kbd {
   border-radius: var(--radius-sm);
 }
 
+.reader-article figure {
+  margin: 34px 0;
+}
+
+.reader-article figure img {
+  width: min(100%, 680px);
+  margin-bottom: 9px;
+  border: 1px solid var(--line);
+  background: var(--canvas-deep);
+}
+
+.reader-article figcaption {
+  color: var(--ink-muted);
+  font-size: 11px;
+  text-align: center;
+}
+
 .reader-article pre {
   overflow: auto;
   padding: 16px;

@@ -433,7 +433,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
             {source.kind === 'web' && (
               <button className="button ghost compact" onClick={() => void archive()} disabled={archiving}>
                 {archiving ? <LoaderCircle className="spin" size={15} /> : <FileDown size={15} />}
-                {source.status === 'ready' ? '重新归档' : '保存离线版'}
+                {source.status === 'ready' ? '重新归档' : source.platform === 'xiaohongshu' ? '保存图文' : '保存离线版'}
               </button>
             )}
           </div>
