@@ -17,6 +17,7 @@ import { OcrService } from './ocr'
 import { AiService, ApiKeyStore } from './ai-service'
 import { BrowserController } from './browser-controller'
 import { BackupService } from './backup-service'
+import { WeixinInboxService } from './weixin-service'
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -25,12 +26,16 @@ protocol.registerSchemesAsPrivileged([
   }
 ])
 
+const hasSingleInstanceLock = app.requestSingleInstanceLock()
+if (!hasSingleInstanceLock) app.quit()
+
 let mainWindow: BrowserWindow | null = null
 let database: ZhijiDatabase | null = null
 let sources: SourceService | null = null
 let ai: AiService | null = null
 let browser: BrowserController | null = null
 let backup: BackupService | null = null
+let weixin: WeixinInboxService | null = null
 
 const mimeForPath = (path: string): string => {
   const extension = extname(path).toLocaleLowerCase()
@@ -61,13 +66,19 @@ const isExternalHttpUrl = (value: string): boolean => {
 }
 
 const requireServices = () => {
-  if (!database || !sources || !ai || !browser || !backup || !mainWindow) {
+  if (!database || !sources || !ai || !browser || !backup || !weixin || !mainWindow) {
     throw new Error('应用服务尚未初始化')
   }
-  return { database, sources, ai, browser, backup, mainWindow }
+  return { database, sources, ai, browser, backup, weixin, mainWindow }
 }
 
 const createWindow = (): void => {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.show()
+    mainWindow.focus()
+    return
+  }
+  void app.dock?.show()
   mainWindow = new BrowserWindow({
     width: 1480,
     height: 940,
@@ -159,6 +170,21 @@ const registerIpc = (): void => {
   }
 
   handle('dashboard:get', () => requireServices().database.getDashboard())
+  handle('inbox:list', () => requireServices().database.listInbox())
+  handle('inbox:start', (_event, id: string) => {
+    const services = requireServices()
+    const item = services.database.getInboxItem(id)
+    if (!item || item.status !== 'waiting') throw new Error('这条待学习内容已被处理')
+    const result = services.sources.createWebSource(item.url)
+    services.database.openInboxItem(id, result.source.id)
+    services.mainWindow.webContents.send('inbox:changed', services.database.countInbox())
+    return result
+  })
+  handle('inbox:dismiss', (_event, id: string) => {
+    const services = requireServices()
+    services.database.dismissInboxItem(id)
+    services.mainWindow.webContents.send('inbox:changed', services.database.countInbox())
+  })
   handle('sources:list', () => requireServices().database.listSources())
   handle('sources:get', (_event, id: string) => requireServices().database.getSourceDetail(id))
   handle('sources:create-web', (_event, url: string) => requireServices().sources.createWebSource(url))
@@ -219,6 +245,11 @@ const registerIpc = (): void => {
   handle('settings:get', () => requireServices().ai.getSettings())
   handle('settings:save', (_event, input) => requireServices().ai.saveSettings(input))
   handle('settings:test-ai', () => requireServices().ai.testConnection())
+  handle('weixin:status', () => requireServices().weixin.status())
+  handle('weixin:start-pairing', () => requireServices().weixin.startPairing())
+  handle('weixin:pairing', () => requireServices().weixin.pairingStatus())
+  handle('weixin:cancel-pairing', () => requireServices().weixin.cancelPairing())
+  handle('weixin:disconnect', () => requireServices().weixin.disconnect())
 
   handle('ai:chat', (event, input: ChatRequest) => {
     const services = requireServices()
@@ -288,18 +319,31 @@ app.whenReady().then(() => {
   sources = new SourceService(database, ocr)
   ai = new AiService(database, new ApiKeyStore())
   backup = new BackupService(database, sources.sourceRoot)
+  weixin = new WeixinInboxService(database, (count) => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('inbox:changed', count)
+  })
+  weixin.start()
   registerProtocol()
   registerIpc()
-  createWindow()
+  const openedAtLogin = app.getLoginItemSettings().wasOpenedAtLogin
+  if (process.argv.includes('--background') || openedAtLogin) void app.dock?.hide()
+  else createWindow()
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
   })
 })
 
+app.on('second-instance', () => createWindow())
+
 app.on('before-quit', () => {
+  weixin?.stop()
+  weixin = null
   database?.close()
   database = null
 })
 
-app.on('window-all-closed', () => app.quit())
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin' || !weixin?.status().configured) app.quit()
+  else void app.dock?.hide()
+})

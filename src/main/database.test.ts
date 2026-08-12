@@ -156,4 +156,34 @@ describe('ZhijiDatabase', () => {
     expect(reviewed?.card.nextReviewAt).toBeTruthy()
     expect(new Date(reviewed?.dueAt ?? 0).getTime()).toBeGreaterThan(Date.now())
   })
+
+  it('keeps WeChat deliveries in a deduplicated waiting inbox', () => {
+    const first = database.addInboxItem({
+      messageId: 'wx-100:0',
+      url: 'https://mp.weixin.qq.com/s/example',
+      platform: 'wechat',
+      rawText: '一篇文章 https://mp.weixin.qq.com/s/example'
+    })
+    const duplicate = database.addInboxItem({
+      messageId: 'wx-101:0',
+      url: 'https://mp.weixin.qq.com/s/example',
+      platform: 'wechat',
+      rawText: '重复分享'
+    })
+
+    expect(first.inserted).toBe(true)
+    expect(duplicate.inserted).toBe(false)
+    expect(database.countInbox()).toBe(1)
+    expect(database.listInbox()[0]?.rawText).toContain('一篇文章')
+
+    const source = database.createSource({
+      kind: 'web',
+      platform: 'wechat',
+      title: 'mp.weixin.qq.com',
+      url: first.item.url
+    })
+    database.openInboxItem(first.item.id, source.id)
+    expect(database.countInbox()).toBe(0)
+    expect(database.getInboxItem(first.item.id)?.sourceId).toBe(source.id)
+  })
 })

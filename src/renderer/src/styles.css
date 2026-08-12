@@ -146,6 +146,26 @@ button:disabled {
   letter-spacing: 0.02em;
 }
 
+.nav-item {
+  position: relative;
+}
+
+.nav-count {
+  position: absolute;
+  top: 5px;
+  right: 6px;
+  display: grid;
+  min-width: 16px;
+  height: 16px;
+  place-items: center;
+  padding: 0 4px;
+  border-radius: 8px;
+  color: var(--surface);
+  background: var(--memory);
+  font-size: 8px !important;
+  font-variant-numeric: tabular-nums;
+}
+
 .nav-item:hover {
   color: var(--ink-strong);
   background: oklch(91.5% 0.016 85);
@@ -184,10 +204,134 @@ button:disabled {
 }
 
 .home-view,
+.inbox-view,
 .settings-view,
 .review-view {
   height: 100%;
   padding: 74px clamp(38px, 5vw, 88px) 64px;
+}
+
+/* Inbox */
+
+.inbox-view {
+  max-width: 1120px;
+  height: 100%;
+  margin: 0 auto;
+  padding: 74px clamp(38px, 5vw, 80px) 64px;
+}
+
+.inbox-header {
+  align-items: flex-end;
+}
+
+.inbox-header > p {
+  margin: 0 0 4px;
+  color: var(--ink-muted);
+  font-size: 11px;
+}
+
+.inbox-list {
+  border-top: 1px solid var(--line-strong);
+}
+
+.inbox-row {
+  display: grid;
+  grid-template-columns: 42px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 15px;
+  padding: 18px 4px;
+  border-bottom: 1px solid var(--line);
+}
+
+.inbox-platform {
+  display: grid;
+  width: 40px;
+  height: 40px;
+  place-items: center;
+  border-radius: var(--radius-sm);
+  color: var(--ink-muted);
+  background: var(--canvas-deep);
+}
+
+.inbox-platform.wechat { color: oklch(45% 0.1 150); background: oklch(92% 0.045 150); }
+.inbox-platform.xiaohongshu { color: oklch(52% 0.15 25); background: oklch(94% 0.035 25); }
+.inbox-platform.douyin { color: oklch(35% 0.04 230); background: oklch(92% 0.02 230); }
+
+.inbox-copy {
+  min-width: 0;
+}
+
+.inbox-copy > div {
+  display: flex;
+  align-items: baseline;
+  gap: 9px;
+}
+
+.inbox-copy strong {
+  color: var(--ink-strong);
+  font-size: 13px;
+}
+
+.inbox-copy small,
+.inbox-copy a {
+  color: var(--ink-faint);
+  font-size: 9px;
+}
+
+.inbox-copy p {
+  overflow: hidden;
+  margin: 5px 0 3px;
+  color: var(--ink-muted);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.inbox-copy a {
+  display: block;
+  overflow: hidden;
+  color: var(--accent);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.inbox-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.inbox-empty {
+  display: flex;
+  min-height: 430px;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+}
+
+.inbox-empty > span {
+  display: grid;
+  width: 54px;
+  height: 54px;
+  place-items: center;
+  border-radius: 16px;
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.inbox-empty h2 {
+  margin: 18px 0 7px;
+  color: var(--ink-strong);
+  font-size: 17px;
+}
+
+.inbox-empty p {
+  max-width: 46ch;
+  margin: 0;
+  color: var(--ink-muted);
+  font-size: 11px;
+  line-height: 1.7;
 }
 
 .home-view {
@@ -1989,6 +2133,85 @@ kbd {
   background: var(--accent-soft);
   font-size: 10px;
   line-height: 1.45;
+}
+
+.weixin-settings {
+  min-height: 76px;
+}
+
+.weixin-connect-copy > p {
+  max-width: 58ch;
+  margin: 0 0 14px;
+  color: var(--ink-muted);
+  font-size: 11px;
+  line-height: 1.65;
+}
+
+.connection-line {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  margin-bottom: 14px;
+}
+
+.connection-line > div {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.connection-line strong {
+  color: var(--ink-strong);
+  font-size: 12px;
+}
+
+.connection-line small {
+  color: var(--ink-muted);
+  font-size: 9px;
+}
+
+.connection-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--line-strong);
+}
+
+.connection-dot.connected { background: var(--accent); }
+.connection-dot.error { background: var(--danger); }
+.connection-dot.connecting,
+.connection-dot.paused { background: var(--memory); }
+
+.pairing-panel {
+  display: grid;
+  grid-template-columns: 154px minmax(0, 1fr);
+  align-items: center;
+  gap: 24px;
+}
+
+.pairing-panel img {
+  width: 154px;
+  height: 154px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+
+.pairing-panel strong {
+  color: var(--ink-strong);
+  font-size: 13px;
+}
+
+.pairing-panel p,
+.weixin-error {
+  margin: 7px 0 12px;
+  color: var(--ink-muted);
+  font-size: 10px;
+  line-height: 1.6;
+}
+
+.weixin-error {
+  color: var(--danger);
 }
 
 .field {

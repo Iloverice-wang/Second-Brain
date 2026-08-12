@@ -3,6 +3,7 @@ import {
   BookOpenText,
   Brain,
   Clock3,
+  Inbox,
   Home,
   Library,
   Search,
@@ -15,8 +16,9 @@ import { LearningWorkspace } from './views/LearningWorkspace'
 import { LibraryView } from './views/LibraryView'
 import { ReviewView } from './views/ReviewView'
 import { SettingsView } from './views/SettingsView'
+import { InboxView } from './views/InboxView'
 
-export type Route = 'home' | 'learn' | 'library' | 'review' | 'settings'
+export type Route = 'home' | 'inbox' | 'learn' | 'library' | 'review' | 'settings'
 
 interface Toast {
   id: number
@@ -26,6 +28,7 @@ interface Toast {
 
 const navItems: Array<{ route: Route; label: string; icon: typeof Home }> = [
   { route: 'home', label: '首页', icon: Home },
+  { route: 'inbox', label: '待学习', icon: Inbox },
   { route: 'library', label: '知识库', icon: Library },
   { route: 'review', label: '复习', icon: Clock3 },
   { route: 'settings', label: '设置', icon: Settings }
@@ -38,6 +41,7 @@ export default function App() {
   const [activeCardId, setActiveCardId] = useState<string | null>(null)
   const [libraryMode, setLibraryMode] = useState<'sources' | 'cards'>('sources')
   const [toast, setToast] = useState<Toast | null>(null)
+  const [inboxCount, setInboxCount] = useState(0)
 
   const notify = useCallback((message: string, tone: Toast['tone'] = 'neutral') => {
     const next = { id: Date.now(), message, tone }
@@ -76,6 +80,11 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [openSource])
 
+  useEffect(() => {
+    void window.zhiji.dashboard().then((data) => setInboxCount(data.inboxCount))
+    return window.zhiji.onInboxChanged(setInboxCount)
+  }, [])
+
   return (
     <div className="app-shell">
       <aside className="nav-rail" aria-label="主导航">
@@ -95,6 +104,9 @@ export default function App() {
               >
                 <Icon size={19} strokeWidth={1.8} />
                 <span>{item.label}</span>
+                {item.route === 'inbox' && inboxCount > 0 ? (
+                  <span className="nav-count" aria-label={`${inboxCount} 条待学习`}>{Math.min(inboxCount, 99)}</span>
+                ) : null}
               </button>
             )
           })}
@@ -118,6 +130,9 @@ export default function App() {
             onReview={() => setRoute('review')}
             notify={notify}
           />
+        )}
+        {route === 'inbox' && (
+          <InboxView onOpenSource={openSource} notify={notify} onCountChange={setInboxCount} />
         )}
         {route === 'learn' && activeSourceId && (
           <LearningWorkspace

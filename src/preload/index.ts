@@ -3,6 +3,14 @@ import type { ChatEvent, ZhijiApi } from '../shared/types'
 
 const api: ZhijiApi = {
   dashboard: () => ipcRenderer.invoke('dashboard:get'),
+  listInbox: () => ipcRenderer.invoke('inbox:list'),
+  startInboxItem: (id) => ipcRenderer.invoke('inbox:start', id),
+  dismissInboxItem: (id) => ipcRenderer.invoke('inbox:dismiss', id),
+  onInboxChanged: (callback) => {
+    const listener = (_event: Electron.IpcRendererEvent, count: number): void => callback(count)
+    ipcRenderer.on('inbox:changed', listener)
+    return () => ipcRenderer.removeListener('inbox:changed', listener)
+  },
   listSources: () => ipcRenderer.invoke('sources:list'),
   getSource: (id) => ipcRenderer.invoke('sources:get', id),
   createWebSource: (url) => ipcRenderer.invoke('sources:create-web', url),
@@ -20,6 +28,11 @@ const api: ZhijiApi = {
   getSettings: () => ipcRenderer.invoke('settings:get'),
   saveSettings: (input) => ipcRenderer.invoke('settings:save', input),
   testAiConnection: () => ipcRenderer.invoke('settings:test-ai'),
+  getWeixinStatus: () => ipcRenderer.invoke('weixin:status'),
+  startWeixinPairing: () => ipcRenderer.invoke('weixin:start-pairing'),
+  getWeixinPairing: () => ipcRenderer.invoke('weixin:pairing'),
+  cancelWeixinPairing: () => ipcRenderer.invoke('weixin:cancel-pairing'),
+  disconnectWeixin: () => ipcRenderer.invoke('weixin:disconnect'),
   sendChat: (input) => ipcRenderer.invoke('ai:chat', input),
   cancelChat: (conversationId) => ipcRenderer.invoke('ai:cancel', conversationId),
   onChatEvent: (callback) => {

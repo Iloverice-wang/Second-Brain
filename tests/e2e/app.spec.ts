@@ -2,6 +2,7 @@ import { test, expect, _electron as electron } from '@playwright/test'
 import { createServer } from 'node:http'
 import { mkdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
+import { ZhijiDatabase } from '../../src/main/database'
 
 test('imports, archives, reads, and remembers a local article', async () => {
   const server = createServer((_request, response) => {
@@ -75,5 +76,48 @@ test('imports, archives, reads, and remembers a local article', async () => {
   } finally {
     await electronApp.close()
     await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+})
+
+test('shows phone deliveries in a quiet waiting inbox', async () => {
+  const dataDirectory = join(process.cwd(), 'test-results', 'electron-inbox-data')
+  rmSync(dataDirectory, { recursive: true, force: true })
+  mkdirSync(dataDirectory, { recursive: true })
+  const database = new ZhijiDatabase(join(dataDirectory, 'zhiji.sqlite'))
+  database.addInboxItem({
+    messageId: 'wx-inbox-1',
+    url: 'https://mp.weixin.qq.com/s/example-article',
+    platform: 'wechat',
+    rawText: '一篇关于高效 MoE 推理的文章 https://mp.weixin.qq.com/s/example-article'
+  })
+  database.addInboxItem({
+    messageId: 'wx-inbox-2',
+    url: 'https://www.xiaohongshu.com/explore/example-note',
+    platform: 'xiaohongshu',
+    rawText: '收藏一篇 CUDA Graph 笔记 https://www.xiaohongshu.com/explore/example-note'
+  })
+  database.close()
+
+  const electronApp = await electron.launch({
+    args: ['.', `--user-data-dir=${dataDirectory}`],
+    env: { ...process.env, NODE_ENV: 'test' }
+  })
+
+  try {
+    const page = await electronApp.firstWindow()
+    const inboxNav = page.getByRole('button', { name: /待学习 2 条待学习/ })
+    await expect(page.getByLabel('2 条待学习')).toBeVisible()
+    await inboxNav.click()
+    await expect(page.getByRole('heading', { name: '待学习', exact: true })).toBeVisible()
+    await expect(page.getByText('一篇关于高效 MoE 推理的文章')).toBeVisible()
+    await expect(page.getByText('收藏一篇 CUDA Graph 笔记')).toBeVisible()
+    await page.screenshot({ path: join(process.cwd(), 'test-results', 'inbox.png'), fullPage: true })
+
+    await page.getByRole('button', { name: '设置', exact: true }).click()
+    await expect(page.getByRole('heading', { name: '微信投递箱' })).toBeVisible()
+    await expect(page.getByRole('button', { name: '获取绑定二维码' })).toBeVisible()
+    await page.screenshot({ path: join(process.cwd(), 'test-results', 'settings-weixin.png'), fullPage: true })
+  } finally {
+    await electronApp.close()
   }
 })

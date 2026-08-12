@@ -12,7 +12,8 @@ import {
   ShieldCheck,
   Upload
 } from 'lucide-react'
-import type { AiSettings } from '../../../shared/types'
+import { MessageCircleMore, QrCode, Unplug } from 'lucide-react'
+import type { AiSettings, WeixinPairing, WeixinStatus } from '../../../shared/types'
 import { errorMessage } from '../utils'
 
 interface Props {
@@ -32,10 +33,45 @@ export function SettingsView({ notify }: Props) {
   const [apiKey, setApiKey] = useState('')
   const [busy, setBusy] = useState<'save' | 'test' | 'export' | 'import' | null>(null)
   const [testMessage, setTestMessage] = useState<string | null>(null)
+  const [weixin, setWeixin] = useState<WeixinStatus | null>(null)
+  const [pairing, setPairing] = useState<WeixinPairing | null>(null)
+  const [weixinBusy, setWeixinBusy] = useState(false)
 
   useEffect(() => {
     void window.zhiji.getSettings().then(setSettings).catch((error) => notify(errorMessage(error), 'error'))
+    void window.zhiji.getWeixinStatus().then(setWeixin).catch((error) => notify(errorMessage(error), 'error'))
   }, [notify])
+
+  useEffect(() => {
+    if (!pairing || !['waiting', 'scanned'].includes(pairing.state)) return
+    const timer = window.setInterval(() => {
+      void Promise.all([window.zhiji.getWeixinPairing(), window.zhiji.getWeixinStatus()]).then(([nextPairing, nextStatus]) => {
+        setPairing(nextPairing)
+        setWeixin(nextStatus)
+        if (nextPairing.state === 'connected') notify('微信投递箱已连接', 'success')
+      })
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [pairing, notify])
+
+  const pairWeixin = async (): Promise<void> => {
+    setWeixinBusy(true)
+    try {
+      setPairing(await window.zhiji.startWeixinPairing())
+    } catch (error) {
+      notify(errorMessage(error), 'error')
+    } finally {
+      setWeixinBusy(false)
+    }
+  }
+
+  const disconnectWeixin = async (): Promise<void> => {
+    if (!window.confirm('断开后，手机发来的链接不会再进入知迹。确定断开吗？')) return
+    await window.zhiji.disconnectWeixin()
+    setPairing(null)
+    setWeixin(await window.zhiji.getWeixinStatus())
+    notify('微信投递箱已断开')
+  }
 
   const save = async (): Promise<void> => {
     setBusy('save')
@@ -108,6 +144,42 @@ export function SettingsView({ notify }: Props) {
   return (
     <div className="settings-view page-scroll">
       <header className="page-header"><div><p className="eyebrow">本地优先</p><h1>设置</h1></div></header>
+
+      <section className="settings-section">
+        <div className="settings-section-intro">
+          <span><MessageCircleMore size={19} /></span>
+          <div><h2>微信投递箱</h2><p>手机发来的链接先进入“待学习”，不经过 Hermes，也不调用 AI。</p></div>
+        </div>
+        <div className="weixin-settings">
+          {weixin?.configured ? (
+            <>
+              <div className="connection-line">
+                <span className={`connection-dot ${weixin.state}`} />
+                <div>
+                  <strong>{weixin.state === 'connected' ? '正在接收' : weixin.state === 'error' ? '需要重新绑定' : '等待恢复连接'}</strong>
+                  <small>{weixin.accountHint} · {weixin.launchAtLogin ? '已随 Mac 登录启动' : '打开知迹后接收'}</small>
+                </div>
+              </div>
+              {weixin.lastError ? <p className="weixin-error">{weixin.lastError}</p> : null}
+              <button className="button ghost" onClick={() => void disconnectWeixin()}><Unplug size={16} /> 断开微信</button>
+            </>
+          ) : pairing?.qrDataUrl ? (
+            <div className="pairing-panel">
+              <img src={pairing.qrDataUrl} alt="WeiXinClawbot 绑定二维码" />
+              <div><strong>{pairing.state === 'scanned' ? '已扫码，请在手机确认' : '用手机微信扫码'}</strong><p>{pairing.message}</p><button className="text-button" onClick={() => { void window.zhiji.cancelWeixinPairing(); setPairing(null) }}>取消</button></div>
+            </div>
+          ) : (
+            <div className="weixin-connect-copy">
+              <p>绑定后，微信公众号、小红书和抖音分享链接会自动排进知迹。Mac 睡眠或关机后，开机将从上次位置继续接收。</p>
+              {pairing?.state === 'error' ? <p className="weixin-error">{pairing.message}</p> : null}
+              <button className="button primary" onClick={() => void pairWeixin()} disabled={weixinBusy}>
+                {weixinBusy ? <LoaderCircle className="spin" size={16} /> : <QrCode size={16} />}
+                获取绑定二维码
+              </button>
+            </div>
+          )}
+        </div>
+      </section>
 
       <section className="settings-section">
         <div className="settings-section-intro">

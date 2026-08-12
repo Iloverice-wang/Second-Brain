@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 import type {
   AiSettings,
   DashboardData,
+  InboxItem,
   KnowledgeCard,
   KnowledgeCardDraft,
   KnowledgeCardSummary,
@@ -168,6 +169,18 @@ export class ZhijiDatabase {
         completed_at TEXT
       );
 
+      CREATE TABLE IF NOT EXISTS inbox_items (
+        id TEXT PRIMARY KEY,
+        message_id TEXT UNIQUE,
+        url TEXT NOT NULL UNIQUE,
+        platform TEXT NOT NULL,
+        raw_text TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'waiting' CHECK (status IN ('waiting', 'opened', 'dismissed')),
+        source_id TEXT REFERENCES sources(id) ON DELETE SET NULL,
+        received_at TEXT NOT NULL,
+        opened_at TEXT
+      );
+
       CREATE TABLE IF NOT EXISTS learning_session_cards (
         session_id TEXT NOT NULL REFERENCES learning_sessions(id) ON DELETE CASCADE,
         card_id TEXT NOT NULL REFERENCES knowledge_cards(id) ON DELETE CASCADE,
@@ -210,6 +223,7 @@ export class ZhijiDatabase {
       CREATE INDEX IF NOT EXISTS idx_cards_review ON knowledge_cards(next_review_at);
       CREATE INDEX IF NOT EXISTS idx_card_sources_card ON card_sources(card_id);
       CREATE INDEX IF NOT EXISTS idx_learning_cards_card ON learning_session_cards(card_id);
+      CREATE INDEX IF NOT EXISTS idx_inbox_status_received ON inbox_items(status, received_at DESC);
     `)
 
     const defaults: Record<string, string> = {
@@ -381,6 +395,69 @@ export class ZhijiDatabase {
       .prepare('SELECT * FROM sources ORDER BY created_at DESC LIMIT ?')
       .all(limit) as Row[]
     return rows.map((row) => this.sourceFromRow(row))
+  }
+
+  addInboxItem(input: {
+    messageId?: string | null
+    url: string
+    platform: SourcePlatform
+    rawText: string
+    receivedAt?: string
+  }): { item: InboxItem; inserted: boolean } {
+    const existing = this.db
+      .prepare('SELECT * FROM inbox_items WHERE url = ? OR (? IS NOT NULL AND message_id = ?) LIMIT 1')
+      .get(input.url, input.messageId ?? null, input.messageId ?? null) as Row | undefined
+    if (existing) return { item: this.inboxItemFromRow(existing), inserted: false }
+    const id = crypto.randomUUID()
+    this.db
+      .prepare(
+        `INSERT INTO inbox_items(id, message_id, url, platform, raw_text, status, received_at)
+         VALUES (?, ?, ?, ?, ?, 'waiting', ?)`
+      )
+      .run(id, input.messageId ?? null, input.url, input.platform, input.rawText, input.receivedAt ?? now())
+    return { item: this.getInboxItem(id) as InboxItem, inserted: true }
+  }
+
+  listInbox(): InboxItem[] {
+    const rows = this.db
+      .prepare("SELECT * FROM inbox_items WHERE status = 'waiting' ORDER BY received_at DESC")
+      .all() as Row[]
+    return rows.map((row) => this.inboxItemFromRow(row))
+  }
+
+  getInboxItem(id: string): InboxItem | null {
+    const row = this.db.prepare('SELECT * FROM inbox_items WHERE id = ?').get(id) as Row | undefined
+    return row ? this.inboxItemFromRow(row) : null
+  }
+
+  countInbox(): number {
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS count FROM inbox_items WHERE status = 'waiting'")
+      .get() as Row
+    return numberValue(row.count)
+  }
+
+  openInboxItem(id: string, sourceId: string): void {
+    this.db
+      .prepare("UPDATE inbox_items SET status = 'opened', source_id = ?, opened_at = ? WHERE id = ?")
+      .run(sourceId, now(), id)
+  }
+
+  dismissInboxItem(id: string): void {
+    this.db.prepare("UPDATE inbox_items SET status = 'dismissed' WHERE id = ?").run(id)
+  }
+
+  private inboxItemFromRow(row: Row): InboxItem {
+    return {
+      id: stringValue(row.id),
+      url: stringValue(row.url),
+      platform: stringValue(row.platform) as SourcePlatform,
+      rawText: stringValue(row.raw_text),
+      status: stringValue(row.status) as InboxItem['status'],
+      sourceId: nullableString(row.source_id),
+      receivedAt: stringValue(row.received_at),
+      openedAt: nullableString(row.opened_at)
+    }
   }
 
   getSource(id: string): Source | null {
@@ -808,6 +885,7 @@ export class ZhijiDatabase {
       recentSources: this.listSources(8),
       recentCards: this.listCards(8),
       dueReviews: this.getReviewQueue(target).map((item) => item.card),
+      inboxCount: this.countInbox(),
       stats: {
         sourceCount: numberValue(statsRow.source_count),
         cardCount: numberValue(statsRow.card_count),

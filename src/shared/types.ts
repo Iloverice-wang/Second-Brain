@@ -114,11 +114,49 @@ export interface DashboardData {
   recentSources: Source[]
   recentCards: KnowledgeCardSummary[]
   dueReviews: KnowledgeCardSummary[]
+  inboxCount: number
   stats: {
     sourceCount: number
     cardCount: number
     learningCount: number
   }
+}
+
+export type InboxItemStatus = 'waiting' | 'opened' | 'dismissed'
+
+export interface InboxItem {
+  id: string
+  url: string
+  platform: SourcePlatform
+  rawText: string
+  status: InboxItemStatus
+  sourceId: string | null
+  receivedAt: string
+  openedAt: string | null
+}
+
+export type WeixinConnectionState =
+  | 'disconnected'
+  | 'connecting'
+  | 'connected'
+  | 'paused'
+  | 'error'
+
+export interface WeixinStatus {
+  configured: boolean
+  state: WeixinConnectionState
+  accountHint: string | null
+  lastReceivedAt: string | null
+  lastError: string | null
+  launchAtLogin: boolean
+}
+
+export type WeixinPairingState = 'idle' | 'waiting' | 'scanned' | 'connected' | 'error'
+
+export interface WeixinPairing {
+  state: WeixinPairingState
+  qrDataUrl: string | null
+  message: string | null
 }
 
 export interface AiSettings {
@@ -181,6 +219,10 @@ export interface BrowserState {
 
 export interface ZhijiApi {
   dashboard(): Promise<DashboardData>
+  listInbox(): Promise<InboxItem[]>
+  startInboxItem(id: string): Promise<ImportResult>
+  dismissInboxItem(id: string): Promise<void>
+  onInboxChanged(callback: (count: number) => void): () => void
   listSources(): Promise<Source[]>
   getSource(id: string): Promise<SourceDetail | null>
   createWebSource(url: string): Promise<ImportResult>
@@ -217,6 +259,11 @@ export interface ZhijiApi {
     relatedKnowledgeLimit: number
   }): Promise<AiSettings>
   testAiConnection(): Promise<{ ok: boolean; message: string }>
+  getWeixinStatus(): Promise<WeixinStatus>
+  startWeixinPairing(): Promise<WeixinPairing>
+  getWeixinPairing(): Promise<WeixinPairing>
+  cancelWeixinPairing(): Promise<void>
+  disconnectWeixin(): Promise<void>
   sendChat(input: ChatRequest): Promise<void>
   cancelChat(conversationId: string): Promise<void>
   onChatEvent(callback: (event: ChatEvent) => void): () => void
