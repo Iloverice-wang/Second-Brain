@@ -1,0 +1,150 @@
+import { useEffect, useState } from 'react'
+import {
+  ArchiveRestore,
+  CheckCircle2,
+  Database,
+  Download,
+  ExternalLink,
+  KeyRound,
+  LoaderCircle,
+  Save,
+  ShieldCheck,
+  Upload
+} from 'lucide-react'
+import type { AiSettings } from '../../../shared/types'
+import { errorMessage } from '../utils'
+
+interface Props {
+  notify: (message: string, tone?: 'neutral' | 'success' | 'error') => void
+}
+
+const defaultSettings: AiSettings = {
+  baseUrl: 'https://api.deepseek.com',
+  model: 'deepseek-v4-flash',
+  hasApiKey: false,
+  reviewDailyTarget: 3
+}
+
+export function SettingsView({ notify }: Props) {
+  const [settings, setSettings] = useState<AiSettings>(defaultSettings)
+  const [apiKey, setApiKey] = useState('')
+  const [busy, setBusy] = useState<'save' | 'test' | 'export' | 'import' | null>(null)
+  const [testMessage, setTestMessage] = useState<string | null>(null)
+
+  useEffect(() => {
+    void window.zhiji.getSettings().then(setSettings).catch((error) => notify(errorMessage(error), 'error'))
+  }, [notify])
+
+  const save = async (): Promise<void> => {
+    setBusy('save')
+    try {
+      const next = await window.zhiji.saveSettings({
+        baseUrl: settings.baseUrl,
+        model: settings.model,
+        apiKey: apiKey || undefined,
+        reviewDailyTarget: settings.reviewDailyTarget
+      })
+      setSettings(next)
+      setApiKey('')
+      notify('设置已保存，API Key 已进入 macOS 钥匙串', 'success')
+    } catch (error) {
+      notify(errorMessage(error), 'error')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const test = async (): Promise<void> => {
+    setBusy('test')
+    setTestMessage(null)
+    try {
+      if (apiKey) {
+        const next = await window.zhiji.saveSettings({
+          baseUrl: settings.baseUrl,
+          model: settings.model,
+          apiKey,
+          reviewDailyTarget: settings.reviewDailyTarget
+        })
+        setSettings(next)
+        setApiKey('')
+      }
+      const result = await window.zhiji.testAiConnection()
+      setTestMessage(result.message)
+      notify(result.message, result.ok ? 'success' : 'error')
+    } catch (error) {
+      notify(errorMessage(error), 'error')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const exportBackup = async (): Promise<void> => {
+    setBusy('export')
+    try {
+      const result = await window.zhiji.exportBackup()
+      if (!result.canceled) notify('完整本地备份已导出', 'success')
+    } catch (error) {
+      notify(errorMessage(error), 'error')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const importBackup = async (): Promise<void> => {
+    if (!window.confirm('导入会替换当前知识库。系统会先自动导出一份恢复备份，然后重启应用。继续吗？')) return
+    setBusy('import')
+    try {
+      await window.zhiji.importBackup()
+    } catch (error) {
+      notify(errorMessage(error), 'error')
+      setBusy(null)
+    }
+  }
+
+  return (
+    <div className="settings-view page-scroll">
+      <header className="page-header"><div><p className="eyebrow">本地优先</p><h1>设置</h1></div></header>
+
+      <section className="settings-section">
+        <div className="settings-section-intro">
+          <span><KeyRound size={19} /></span>
+          <div><h2>陪读 AI</h2><p>支持 DeepSeek V4 和其他 OpenAI 兼容接口。</p></div>
+        </div>
+        <div className="settings-form">
+          <label className="field"><span>接口地址</span><input value={settings.baseUrl} onChange={(event) => setSettings({ ...settings, baseUrl: event.target.value })} /></label>
+          <label className="field"><span>模型名称</span><input value={settings.model} onChange={(event) => setSettings({ ...settings, model: event.target.value })} placeholder="deepseek-v4-flash" /></label>
+          <label className="field"><span>API Key {settings.hasApiKey ? <em>已保存</em> : null}</span><input type="password" value={apiKey} onChange={(event) => setApiKey(event.target.value)} placeholder={settings.hasApiKey ? '留空表示不更换' : '输入 API Key'} /></label>
+          <div className="settings-actions">
+            <button className="button ghost" onClick={() => void test()} disabled={busy !== null}>{busy === 'test' ? <LoaderCircle className="spin" size={16} /> : <ShieldCheck size={16} />} 测试连接</button>
+            <button className="button primary" onClick={() => void save()} disabled={busy !== null}>{busy === 'save' ? <LoaderCircle className="spin" size={16} /> : <Save size={16} />} 保存设置</button>
+          </div>
+          {testMessage ? <p className="settings-feedback"><CheckCircle2 size={15} /> {testMessage}</p> : null}
+        </div>
+      </section>
+
+      <section className="settings-section">
+        <div className="settings-section-intro">
+          <span><ArchiveRestore size={19} /></span>
+          <div><h2>主动复习</h2><p>每天只安排少量卡片，不制造打卡压力。</p></div>
+        </div>
+        <div className="settings-inline-control">
+          <label htmlFor="review-target">每日复习数量</label>
+          <input id="review-target" type="number" min={1} max={30} value={settings.reviewDailyTarget} onChange={(event) => setSettings({ ...settings, reviewDailyTarget: Number(event.target.value) })} />
+          <span>条</span>
+        </div>
+      </section>
+
+      <section className="settings-section">
+        <div className="settings-section-intro">
+          <span><Database size={19} /></span>
+          <div><h2>本地数据</h2><p>文章、图片、知识卡和学习历史都留在这台 Mac。</p></div>
+        </div>
+        <div className="data-actions">
+          <button onClick={() => void exportBackup()} disabled={busy !== null}><Download size={17} /><span><strong>导出完整备份</strong><small>不包含 API Key 和网站登录 Cookie</small></span></button>
+          <button onClick={() => void importBackup()} disabled={busy !== null}><Upload size={17} /><span><strong>从备份恢复</strong><small>恢复前自动保留当前数据</small></span></button>
+          <button onClick={() => void window.zhiji.revealDataFolder()}><ExternalLink size={17} /><span><strong>打开数据文件夹</strong><small>查看本地归档与数据库位置</small></span></button>
+        </div>
+      </section>
+    </div>
+  )
+}

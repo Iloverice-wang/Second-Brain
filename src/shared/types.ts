@@ -1,0 +1,233 @@
+export type SourceKind = 'web' | 'image' | 'pdf' | 'text'
+export type SourcePlatform = 'wechat' | 'xiaohongshu' | 'douyin' | 'web' | 'local'
+export type SourceStatus = 'pending' | 'ready' | 'failed'
+export type CardDecision = 'create' | 'supplement'
+export type ReviewRating = 'forgot' | 'fuzzy' | 'remembered'
+
+export interface Source {
+  id: string
+  kind: SourceKind
+  platform: SourcePlatform
+  title: string
+  url: string | null
+  author: string | null
+  publishedAt: string | null
+  archivedHtmlPath: string | null
+  textPath: string | null
+  screenshotPath: string | null
+  originalPath: string | null
+  excerpt: string | null
+  wordCount: number
+  status: SourceStatus
+  error: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+export interface SourceDetail extends Source {
+  content: string
+  html: string
+  relatedCards: KnowledgeCardSummary[]
+}
+
+export interface SourceAnchor {
+  quote: string
+  prefix?: string
+  suffix?: string
+}
+
+export interface CardSource {
+  sourceId: string
+  sourceTitle: string
+  sourceUrl: string | null
+  platform: SourcePlatform
+  quote: string | null
+  prefix: string | null
+  suffix: string | null
+  firstLearnedAt: string
+  lastLearnedAt: string
+  mentionCount: number
+}
+
+export interface CardRelation {
+  id: string
+  cardId: string
+  title: string
+  relationType: string
+  weight: number
+}
+
+export interface KnowledgeCardSummary {
+  id: string
+  title: string
+  aliases: string[]
+  summary: string
+  learningCount: number
+  sourceCount: number
+  nextReviewAt: string | null
+  updatedAt: string
+}
+
+export interface KnowledgeCard extends KnowledgeCardSummary {
+  body: string
+  createdAt: string
+  sources: CardSource[]
+  relations: CardRelation[]
+  revisionCount: number
+}
+
+export interface KnowledgeCardDraft {
+  title: string
+  aliases: string[]
+  body: string
+  relationTitles: string[]
+  sourceId: string
+  anchor: SourceAnchor | null
+  suggestedExistingCardId: string | null
+  suggestedExistingCardTitle: string | null
+  confidence: number
+}
+
+export interface LearningSession {
+  id: string
+  sourceId: string
+  startedAt: string
+  completedAt: string | null
+}
+
+export interface ReviewItem {
+  card: KnowledgeCard
+  question: string
+  dueAt: string
+}
+
+export interface SearchResult {
+  entityType: 'card' | 'source'
+  id: string
+  title: string
+  excerpt: string
+  score: number
+  metadata: string
+}
+
+export interface DashboardData {
+  recentSources: Source[]
+  recentCards: KnowledgeCardSummary[]
+  dueReviews: KnowledgeCardSummary[]
+  stats: {
+    sourceCount: number
+    cardCount: number
+    learningCount: number
+  }
+}
+
+export interface AiSettings {
+  baseUrl: string
+  model: string
+  hasApiKey: boolean
+  reviewDailyTarget: number
+}
+
+export interface AiContextCard {
+  id: string
+  title: string
+  body: string
+  sourceCount: number
+}
+
+export interface ChatMessage {
+  id: string
+  role: 'user' | 'assistant'
+  content: string
+  citations?: Array<{
+    type: 'current-source' | 'memory' | 'model'
+    label: string
+  }>
+  createdAt: string
+}
+
+export interface ChatRequest {
+  conversationId: string
+  sourceId: string | null
+  question: string
+  selectedText: string | null
+}
+
+export interface ChatEvent {
+  conversationId: string
+  type: 'start' | 'chunk' | 'done' | 'error'
+  content?: string
+  message?: string
+}
+
+export interface ImportResult {
+  source: Source
+  warning?: string
+}
+
+export interface BackupResult {
+  canceled: boolean
+  path?: string
+}
+
+export interface BrowserState {
+  visible: boolean
+  url: string
+  canGoBack: boolean
+  canGoForward: boolean
+  loading: boolean
+}
+
+export interface ZhijiApi {
+  dashboard(): Promise<DashboardData>
+  listSources(): Promise<Source[]>
+  getSource(id: string): Promise<SourceDetail | null>
+  createWebSource(url: string): Promise<ImportResult>
+  importFiles(): Promise<ImportResult[]>
+  archiveCurrentSource(sourceId: string): Promise<SourceDetail>
+  removeSource(id: string): Promise<void>
+  listCards(): Promise<KnowledgeCardSummary[]>
+  getCard(id: string): Promise<KnowledgeCard | null>
+  createCardDraft(input: {
+    sourceId: string
+    selectedText: string
+    question?: string
+  }): Promise<KnowledgeCardDraft>
+  saveCardDraft(input: {
+    decision: CardDecision
+    cardId?: string
+    draft: KnowledgeCardDraft
+  }): Promise<KnowledgeCard>
+  completeLearning(input: { sourceId: string; cardIds: string[] }): Promise<void>
+  search(query: string): Promise<SearchResult[]>
+  getReviewQueue(limit?: number): Promise<ReviewItem[]>
+  submitReview(input: {
+    cardId: string
+    rating: ReviewRating
+    answer: string
+    question: string
+  }): Promise<ReviewItem | null>
+  getSettings(): Promise<AiSettings>
+  saveSettings(input: {
+    baseUrl: string
+    model: string
+    apiKey?: string
+    reviewDailyTarget: number
+  }): Promise<AiSettings>
+  testAiConnection(): Promise<{ ok: boolean; message: string }>
+  sendChat(input: ChatRequest): Promise<void>
+  cancelChat(conversationId: string): Promise<void>
+  onChatEvent(callback: (event: ChatEvent) => void): () => void
+  showBrowser(sourceId: string): Promise<BrowserState>
+  hideBrowser(): Promise<void>
+  browserBack(): Promise<BrowserState>
+  browserForward(): Promise<BrowserState>
+  browserReload(): Promise<BrowserState>
+  browserState(): Promise<BrowserState>
+  browserSelection(): Promise<string>
+  setBrowserBounds(bounds: { x: number; y: number; width: number; height: number }): Promise<void>
+  exportBackup(): Promise<BackupResult>
+  importBackup(): Promise<BackupResult>
+  revealDataFolder(): Promise<void>
+  platform: 'darwin'
+}

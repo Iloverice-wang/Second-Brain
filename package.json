@@ -1,0 +1,84 @@
+{
+  "name": "zhiji",
+  "version": "0.1.0",
+  "description": "知迹，一款有来源、会联想、能复习的本地第二大脑",
+  "main": "out/main/index.js",
+  "author": "Zhiji contributors",
+  "license": "UNLICENSED",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "start": "electron-vite preview",
+    "build": "electron-vite build",
+    "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:e2e": "playwright test",
+    "native:icon": "node scripts/build-icon.mjs",
+    "native:ocr": "node scripts/build-ocr.mjs",
+    "dist": "pnpm native:icon && pnpm native:ocr && pnpm build && electron-builder --mac"
+  },
+  "dependencies": {
+    "@mozilla/readability": "latest",
+    "archiver": "latest",
+    "dompurify": "latest",
+    "extract-zip": "latest",
+    "jsdom": "latest",
+    "lucide-react": "latest",
+    "openai": "latest",
+    "pdfjs-dist": "latest",
+    "react": "latest",
+    "react-dom": "latest",
+    "react-markdown": "latest",
+    "remark-gfm": "latest",
+    "sanitize-html": "latest",
+    "zod": "latest"
+  },
+  "devDependencies": {
+    "@electron-toolkit/tsconfig": "latest",
+    "@playwright/test": "latest",
+    "@testing-library/jest-dom": "latest",
+    "@testing-library/react": "latest",
+    "@types/archiver": "latest",
+    "@types/node": "latest",
+    "@types/react": "latest",
+    "@types/react-dom": "latest",
+    "@types/sanitize-html": "latest",
+    "@vitejs/plugin-react": "latest",
+    "electron": "latest",
+    "electron-builder": "latest",
+    "electron-vite": "latest",
+    "typescript": "latest",
+    "vite": "latest",
+    "vitest": "latest"
+  },
+  "build": {
+    "appId": "app.zhiji.desktop",
+    "productName": "知迹",
+    "asar": true,
+    "files": [
+      "out/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "native/bin/zhiji-ocr",
+        "to": "native/zhiji-ocr"
+      }
+    ],
+    "mac": {
+      "icon": "assets/app-icon.icns",
+      "category": "public.app-category.education",
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "hardenedRuntime": true,
+      "gatekeeperAssess": false
+    },
+    "dmg": {
+      "title": "知迹 ${version}"
+    }
+  }
+}

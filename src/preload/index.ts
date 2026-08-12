@@ -1,0 +1,44 @@
+import { contextBridge, ipcRenderer } from 'electron'
+import type { ChatEvent, ZhijiApi } from '../shared/types'
+
+const api: ZhijiApi = {
+  dashboard: () => ipcRenderer.invoke('dashboard:get'),
+  listSources: () => ipcRenderer.invoke('sources:list'),
+  getSource: (id) => ipcRenderer.invoke('sources:get', id),
+  createWebSource: (url) => ipcRenderer.invoke('sources:create-web', url),
+  importFiles: () => ipcRenderer.invoke('sources:import-files'),
+  archiveCurrentSource: (sourceId) => ipcRenderer.invoke('sources:archive-current', sourceId),
+  removeSource: (id) => ipcRenderer.invoke('sources:remove', id),
+  listCards: () => ipcRenderer.invoke('cards:list'),
+  getCard: (id) => ipcRenderer.invoke('cards:get', id),
+  createCardDraft: (input) => ipcRenderer.invoke('cards:create-draft', input),
+  saveCardDraft: (input) => ipcRenderer.invoke('cards:save-draft', input),
+  completeLearning: (input) => ipcRenderer.invoke('learning:complete', input),
+  search: (query) => ipcRenderer.invoke('search:run', query),
+  getReviewQueue: (limit) => ipcRenderer.invoke('reviews:queue', limit),
+  submitReview: (input) => ipcRenderer.invoke('reviews:submit', input),
+  getSettings: () => ipcRenderer.invoke('settings:get'),
+  saveSettings: (input) => ipcRenderer.invoke('settings:save', input),
+  testAiConnection: () => ipcRenderer.invoke('settings:test-ai'),
+  sendChat: (input) => ipcRenderer.invoke('ai:chat', input),
+  cancelChat: (conversationId) => ipcRenderer.invoke('ai:cancel', conversationId),
+  onChatEvent: (callback) => {
+    const listener = (_event: Electron.IpcRendererEvent, value: ChatEvent): void => callback(value)
+    ipcRenderer.on('ai:chat-event', listener)
+    return () => ipcRenderer.removeListener('ai:chat-event', listener)
+  },
+  showBrowser: (sourceId) => ipcRenderer.invoke('browser:show', sourceId),
+  hideBrowser: () => ipcRenderer.invoke('browser:hide'),
+  browserBack: () => ipcRenderer.invoke('browser:back'),
+  browserForward: () => ipcRenderer.invoke('browser:forward'),
+  browserReload: () => ipcRenderer.invoke('browser:reload'),
+  browserState: () => ipcRenderer.invoke('browser:state'),
+  browserSelection: () => ipcRenderer.invoke('browser:selection'),
+  setBrowserBounds: (bounds) => ipcRenderer.invoke('browser:set-bounds', bounds),
+  exportBackup: () => ipcRenderer.invoke('backup:export'),
+  importBackup: () => ipcRenderer.invoke('backup:import'),
+  revealDataFolder: () => ipcRenderer.invoke('data:reveal'),
+  platform: 'darwin'
+}
+
+contextBridge.exposeInMainWorld('zhiji', api)
