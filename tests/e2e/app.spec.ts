@@ -67,7 +67,7 @@ test('imports, archives, reads, and remembers a local article', async () => {
     await expect(page.locator('.card-detail')).toContainText('来源轨迹')
     await page.locator('.provenance-section button').click()
     await expect(page.getByRole('button', { name: '阅读模式' })).toHaveClass(/is-active/)
-    await expect.poll(async () => page.evaluate(() => window.getSelection()?.toString() ?? '')).toContain('CUDA Graph 会把一组 GPU 操作记录成可重复提交的图')
+    await expect.poll(async () => page.evaluate(() => window.getSelection()?.toString() ?? ''), { timeout: 5_000 }).toContain('CUDA Graph 会把一组 GPU 操作记录成可重复提交的图')
 
     await page.getByRole('button', { name: '首页', exact: true }).click()
     await expect(page.getByText('CUDA Graph', { exact: true })).toBeVisible()

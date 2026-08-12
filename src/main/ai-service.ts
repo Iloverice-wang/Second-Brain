@@ -74,6 +74,7 @@ export class AiService {
     model: string
     apiKey?: string
     reviewDailyTarget: number
+    relatedKnowledgeLimit: number
   }): AiSettings {
     const baseUrl = input.baseUrl.trim().replace(/\/+$/, '')
     if (!/^https:\/\//i.test(baseUrl) && !/^http:\/\/localhost(?::\d+)?/i.test(baseUrl)) {
@@ -84,7 +85,8 @@ export class AiService {
     this.database.saveSettings({
       baseUrl,
       model: input.model.trim(),
-      reviewDailyTarget: input.reviewDailyTarget
+      reviewDailyTarget: input.reviewDailyTarget,
+      relatedKnowledgeLimit: input.relatedKnowledgeLimit
     })
     return this.getSettings()
   }

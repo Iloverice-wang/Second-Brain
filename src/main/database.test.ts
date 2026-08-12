@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -91,6 +91,38 @@ describe('ZhijiDatabase', () => {
     const results = database.search('专家 推理')
     expect(results.some((result) => result.id === source.id)).toBe(true)
     expect(database.search('Expert Flow').some((result) => result.id === card.id)).toBe(true)
+  })
+
+  it('limits related knowledge to the user setting', () => {
+    const source = database.createSource({ kind: 'text', platform: 'local', title: 'GPU 笔记' })
+    for (const title of ['CUDA Graph', 'CUDA Kernel', 'CUDA Stream', 'CUDA Event']) {
+      database.saveCardDraft({
+        decision: 'create',
+        draft: {
+          title,
+          aliases: [],
+          body: `${title} 的知识正文`,
+          relationTitles: [],
+          sourceId: source.id,
+          anchor: null,
+          suggestedExistingCardId: null,
+          suggestedExistingCardTitle: null,
+          confidence: 1
+        }
+      })
+    }
+    database.saveSettings({
+      ...database.getSettings(),
+      relatedKnowledgeLimit: 2
+    })
+    const textPath = join(directory, 'gpu.txt')
+    writeFileSync(textPath, 'CUDA Graph、CUDA Kernel、CUDA Stream 和 CUDA Event 都与调度有关。', 'utf8')
+    database.updateSource(source.id, {
+      status: 'ready',
+      textPath,
+      content: 'CUDA Graph、CUDA Kernel、CUDA Stream 和 CUDA Event 都与调度有关。'
+    })
+    expect(database.getSourceDetail(source.id)?.relatedCards).toHaveLength(2)
   })
 
   it('schedules active review from user ratings', () => {

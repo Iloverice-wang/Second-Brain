@@ -148,7 +148,7 @@ export class BrowserController {
   destroy(): void {
     if (this.view) {
       this.window.contentView.removeChildView(this.view)
-      this.view.webContents.close()
+      if (!this.view.webContents.isDestroyed()) this.view.webContents.close({ waitForBeforeUnload: false })
       this.view = null
     }
   }

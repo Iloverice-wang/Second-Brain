@@ -407,7 +407,7 @@ export class ZhijiDatabase {
       ...source,
       content,
       html,
-      relatedCards: this.relatedCardsForText(content)
+      relatedCards: this.relatedCardsForText(content, this.getSettings().relatedKnowledgeLimit)
     }
   }
 
@@ -525,7 +525,7 @@ export class ZhijiDatabase {
       .map((row) => row.content)
   }
 
-  private relatedCardsForText(text: string): KnowledgeCardSummary[] {
+  private relatedCardsForText(text: string, limit: number): KnowledgeCardSummary[] {
     if (!text) return []
     const lower = text.toLocaleLowerCase()
     return this.listCards(500)
@@ -538,7 +538,7 @@ export class ZhijiDatabase {
       }))
       .filter((entry) => entry.score > 0)
       .sort((a, b) => b.score - a.score || b.card.learningCount - a.card.learningCount)
-      .slice(0, 12)
+      .slice(0, limit)
       .map((entry) => entry.card)
   }
 
@@ -823,11 +823,12 @@ export class ZhijiDatabase {
       baseUrl: settings.ai_base_url || 'https://api.deepseek.com',
       model: settings.ai_model || 'deepseek-v4-flash',
       hasApiKey: false,
-      reviewDailyTarget: Number(settings.review_daily_target || 3)
+      reviewDailyTarget: Number(settings.review_daily_target || 3),
+      relatedKnowledgeLimit: Number(settings.related_knowledge_limit || 3)
     }
   }
 
-  saveSettings(input: Pick<AiSettings, 'baseUrl' | 'model' | 'reviewDailyTarget'>): AiSettings {
+  saveSettings(input: Pick<AiSettings, 'baseUrl' | 'model' | 'reviewDailyTarget' | 'relatedKnowledgeLimit'>): AiSettings {
     const upsert = this.db.prepare(
       'INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
     )
@@ -835,6 +836,7 @@ export class ZhijiDatabase {
       upsert.run('ai_base_url', input.baseUrl)
       upsert.run('ai_model', input.model)
       upsert.run('review_daily_target', String(Math.max(1, Math.min(input.reviewDailyTarget, 30))))
+      upsert.run('related_knowledge_limit', String(Math.max(1, Math.min(input.relatedKnowledgeLimit, 12))))
     })
     return this.getSettings()
   }

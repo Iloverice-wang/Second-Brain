@@ -126,6 +126,7 @@ export interface AiSettings {
   model: string
   hasApiKey: boolean
   reviewDailyTarget: number
+  relatedKnowledgeLimit: number
 }
 
 export interface AiContextCard {
@@ -213,6 +214,7 @@ export interface ZhijiApi {
     model: string
     apiKey?: string
     reviewDailyTarget: number
+    relatedKnowledgeLimit: number
   }): Promise<AiSettings>
   testAiConnection(): Promise<{ ok: boolean; message: string }>
   sendChat(input: ChatRequest): Promise<void>

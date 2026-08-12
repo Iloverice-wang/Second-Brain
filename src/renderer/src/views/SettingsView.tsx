@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import {
   ArchiveRestore,
+  Brain,
   CheckCircle2,
   Database,
   Download,
@@ -22,7 +23,8 @@ const defaultSettings: AiSettings = {
   baseUrl: 'https://api.deepseek.com',
   model: 'deepseek-v4-flash',
   hasApiKey: false,
-  reviewDailyTarget: 3
+  reviewDailyTarget: 3,
+  relatedKnowledgeLimit: 3
 }
 
 export function SettingsView({ notify }: Props) {
@@ -42,7 +44,8 @@ export function SettingsView({ notify }: Props) {
         baseUrl: settings.baseUrl,
         model: settings.model,
         apiKey: apiKey || undefined,
-        reviewDailyTarget: settings.reviewDailyTarget
+        reviewDailyTarget: settings.reviewDailyTarget,
+        relatedKnowledgeLimit: settings.relatedKnowledgeLimit
       })
       setSettings(next)
       setApiKey('')
@@ -63,7 +66,8 @@ export function SettingsView({ notify }: Props) {
           baseUrl: settings.baseUrl,
           model: settings.model,
           apiKey,
-          reviewDailyTarget: settings.reviewDailyTarget
+          reviewDailyTarget: settings.reviewDailyTarget,
+          relatedKnowledgeLimit: settings.relatedKnowledgeLimit
         })
         setSettings(next)
         setApiKey('')
@@ -119,6 +123,18 @@ export function SettingsView({ notify }: Props) {
             <button className="button primary" onClick={() => void save()} disabled={busy !== null}>{busy === 'save' ? <LoaderCircle className="spin" size={16} /> : <Save size={16} />} 保存设置</button>
           </div>
           {testMessage ? <p className="settings-feedback"><CheckCircle2 size={15} /> {testMessage}</p> : null}
+        </div>
+      </section>
+
+      <section className="settings-section">
+        <div className="settings-section-intro">
+          <span><Brain size={19} /></span>
+          <div><h2>关联知识</h2><p>阅读一篇新文章时，左侧只露出最相关的少量旧知识。</p></div>
+        </div>
+        <div className="settings-inline-control">
+          <label htmlFor="related-limit">每篇最多显示</label>
+          <input id="related-limit" type="number" min={1} max={12} value={settings.relatedKnowledgeLimit} onChange={(event) => setSettings({ ...settings, relatedKnowledgeLimit: Number(event.target.value) })} />
+          <span>条</span>
         </div>
       </section>
 

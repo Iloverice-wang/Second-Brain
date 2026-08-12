@@ -96,8 +96,8 @@ const createWindow = (): void => {
     if (isExternalHttpUrl(url)) void shell.openExternal(url)
   })
   mainWindow.once('ready-to-show', () => mainWindow?.show())
+  mainWindow.once('close', () => browser?.destroy())
   mainWindow.on('closed', () => {
-    browser?.destroy()
     browser = null
     mainWindow = null
   })
