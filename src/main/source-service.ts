@@ -509,6 +509,7 @@ export class SourceService {
         })
       }
       const dom = new JSDOM(raw, { url: pageUrl })
+      this.prepareLazyImages(dom.window.document, pageUrl)
       const parsed = new Readability(dom.window.document.cloneNode(true) as Document, {
         keepClasses: false,
         charThreshold: 120
@@ -517,7 +518,13 @@ export class SourceService {
       const title = parsed?.title?.trim() || dom.window.document.title.trim() || source.title
       const text = parsed?.textContent?.trim() || fallbackText
       const cleaned = this.cleanArticleHtml(parsed?.content || dom.window.document.body?.innerHTML || '', sourceId)
-      const articleDocument = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${this.escapeHtml(title)}</title></head><body><article>${cleaned}</article></body></html>`
+      const localized = await this.localizeArticleImages(
+        cleaned,
+        sourceId,
+        pageUrl,
+        (url, init) => contents.session.fetch(url, init)
+      )
+      const articleDocument = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${this.escapeHtml(title)}</title></head><body><article>${localized}</article></body></html>`
       writeFileSync(articlePath, articleDocument, 'utf8')
       writeFileSync(textPath, text, 'utf8')
       this.database.updateSource(sourceId, {
@@ -867,6 +874,94 @@ export class SourceService {
       writeFileSync(screenshotPath, image.toPNG())
     } finally {
       if (attachedHere && contents.debugger.isAttached()) contents.debugger.detach()
+    }
+  }
+
+  private prepareLazyImages(document: Document, pageUrl: string): void {
+    document.querySelectorAll<HTMLImageElement>('img').forEach((image) => {
+      const candidates = [
+        image.getAttribute('data-src'),
+        image.getAttribute('data-original'),
+        image.getAttribute('data-lazy-src'),
+        image.getAttribute('data-actualsrc'),
+        image.getAttribute('src')
+      ]
+      const candidate = candidates.find((value) => value && !/^data:image\/svg\+xml/i.test(value))
+      if (!candidate) return
+      try {
+        image.setAttribute('src', new URL(candidate, pageUrl).href)
+      } catch {
+        // Keep the browser-provided value when it cannot be resolved as a URL.
+      }
+    })
+  }
+
+  private async localizeArticleImages(
+    html: string,
+    sourceId: string,
+    pageUrl: string,
+    fetcher: typeof fetch
+  ): Promise<string> {
+    const dom = new JSDOM(`<main>${html}</main>`, { url: pageUrl })
+    const images = Array.from(dom.window.document.querySelectorAll('main img')) as HTMLImageElement[]
+    const directory = join(this.sourceDirectory(sourceId), 'images')
+    mkdirSync(directory, { recursive: true })
+    let sequence = 0
+    for (const image of images.slice(0, 60)) {
+      const current = image.getAttribute('src')?.trim() ?? ''
+      if (!/^https?:\/\//i.test(current)) continue
+      const local = await this.downloadArticleImage(current, directory, sequence + 1, pageUrl, fetcher)
+      if (!local) continue
+      sequence += 1
+      image.setAttribute('src', `zhiji-asset://source/${sourceId}/images/${encodeURIComponent(local)}`)
+      image.removeAttribute('srcset')
+    }
+    return dom.window.document.querySelector('main')?.innerHTML ?? html
+  }
+
+  private async downloadArticleImage(
+    imageUrl: string,
+    destinationDirectory: string,
+    sequence: number,
+    referer: string,
+    fetcher: typeof fetch
+  ): Promise<string | null> {
+    try {
+      const url = new URL(imageUrl)
+      const hostname = url.hostname.toLocaleLowerCase()
+      const localTestHost = process.env.NODE_ENV === 'test' && ['127.0.0.1', 'localhost'].includes(hostname)
+      if (!localTestHost && url.protocol !== 'https:') return null
+      if (!localTestHost && /^(localhost|0\.0\.0\.0|127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(hostname)) return null
+      const response = await fetcher(url.href, {
+        redirect: 'follow',
+        headers: {
+          accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+          referer,
+          'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/130 Safari/537.36'
+        },
+        signal: AbortSignal.timeout(25_000)
+      })
+      if (!response.ok) return null
+      const maximumBytes = 25 * 1024 * 1024
+      const contentLength = Number(response.headers.get('content-length') || 0)
+      if (contentLength > maximumBytes) return null
+      const type = response.headers.get('content-type')?.split(';')[0].trim().toLocaleLowerCase() ?? ''
+      if (type && !type.startsWith('image/')) return null
+      const bytes = Buffer.from(await response.arrayBuffer())
+      if (!bytes.length || bytes.length > maximumBytes) return null
+      const extension = ({
+        'image/jpeg': '.jpg',
+        'image/png': '.png',
+        'image/webp': '.webp',
+        'image/avif': '.avif',
+        'image/gif': '.gif',
+        'image/svg+xml': '.svg'
+      } as Record<string, string>)[type] ?? '.jpg'
+      const filename = `${String(sequence).padStart(2, '0')}${extension}`
+      writeFileSync(join(destinationDirectory, filename), bytes)
+      return filename
+    } catch {
+      return null
     }
   }
 

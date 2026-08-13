@@ -1,5 +1,5 @@
 import { createServer, type Server } from 'node:http'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -46,13 +46,20 @@ describe('AiService OpenAI-compatible integration', () => {
         response.write(`data: ${JSON.stringify({ id: 'chat-1', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { content: '【当前来源】CUDA Graph 能减少 kernel launch 固定开销。' }, finish_reason: null }] })}\n\n`)
         response.end('data: [DONE]\n\n')
       } else {
+        const serialized = JSON.stringify(body)
+        const content = serialized.includes('候选知识卡')
+          ? JSON.stringify({ suggestedTitle: 'CUDA Graph：降低推理调度开销', cards: [
+              { title: 'CUDA Graph', aliases: ['CUDA 图'], body: '记录并复用 GPU 操作图，降低重复提交开销。', relationTitles: ['Kernel Launch'], sourceQuote: 'CUDA Graph 会记录一组 GPU 操作。', confidence: 0.94 },
+              { title: 'Kernel Launch 开销', aliases: [], body: '逐个发射 Kernel 会带来固定调度开销。', relationTitles: ['CUDA Graph'], sourceQuote: '降低重复提交开销', confidence: 0.88 }
+            ] })
+          : JSON.stringify({ title: 'CUDA Graph', aliases: ['CUDA 图'], body: '记录并复用 GPU 操作图，降低重复提交开销。', relationTitles: ['Kernel Launch'], confidence: 0.96 })
         response.writeHead(200, { 'content-type': 'application/json' })
         response.end(JSON.stringify({
           id: 'chat-2',
           object: 'chat.completion',
           created: 0,
           model: 'test-model',
-          choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify({ title: 'CUDA Graph', aliases: ['CUDA 图'], body: '记录并复用 GPU 操作图，降低重复提交开销。', relationTitles: ['Kernel Launch'], confidence: 0.96 }) } }]
+          choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content } }]
         }))
       }
     })
@@ -69,7 +76,13 @@ describe('AiService OpenAI-compatible integration', () => {
     const address = server.address()
     if (!address || typeof address === 'string') throw new Error('Mock AI server did not start')
     const source = database.createSource({ kind: 'text', platform: 'local', title: '推理调度文章' })
-    database.updateSource(source.id, { status: 'ready', content: 'CUDA Graph 会记录一组 GPU 操作。' })
+    const sourceDirectory = join(directory, 'sources', source.id)
+    mkdirSync(sourceDirectory, { recursive: true })
+    const textPath = join(sourceDirectory, 'article.txt')
+    const articlePath = join(sourceDirectory, 'article.html')
+    writeFileSync(textPath, 'CUDA Graph 会记录一组 GPU 操作。', 'utf8')
+    writeFileSync(articlePath, '<p>CUDA Graph 会记录一组 GPU 操作。</p>', 'utf8')
+    database.updateSource(source.id, { status: 'ready', textPath, archivedHtmlPath: articlePath, content: 'CUDA Graph 会记录一组 GPU 操作。' })
     const keyStore = new ApiKeyStore(join(directory, 'secrets.json'))
     keyStore.set('test-key')
     const ai = new AiService(database, keyStore)
@@ -97,5 +110,11 @@ describe('AiService OpenAI-compatible integration', () => {
     expect(draft).toMatchObject({ title: 'CUDA Graph', aliases: ['CUDA 图'], confidence: 0.96 })
     expect(draft.anchor?.quote).toContain('CUDA Graph')
     expect(JSON.stringify(requests)).toContain('推理调度文章')
+
+    const sourceDrafts = await ai.createSourceKnowledgeDrafts({ sourceId: source.id, limit: 6 })
+    expect(sourceDrafts.drafts).toHaveLength(2)
+    expect(sourceDrafts).toMatchObject({ status: 'ready', suggestedTitle: 'CUDA Graph：降低推理调度开销' })
+    expect(sourceDrafts.drafts[0]).toMatchObject({ title: 'CUDA Graph', sourceId: source.id })
+    expect(sourceDrafts.drafts[0].anchor?.quote).toContain('CUDA Graph')
   })
 })

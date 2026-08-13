@@ -7,7 +7,8 @@ import type {
   ChatEvent,
   ChatRequest,
   KnowledgeCardDraft,
-  SourceAnchor
+  SourceAnchor,
+  SourceKnowledgeDrafts
 } from '../shared/types'
 import { ZhijiDatabase } from './database'
 
@@ -17,6 +18,11 @@ interface DraftPayload {
   body?: unknown
   relationTitles?: unknown
   confidence?: unknown
+}
+
+interface SourceDraftPayload {
+  cards?: unknown
+  suggestedTitle?: unknown
 }
 
 const clamp = (value: number, minimum: number, maximum: number): number =>
@@ -59,6 +65,7 @@ export class ApiKeyStore {
 
 export class AiService {
   private controllers = new Map<string, AbortController>()
+  private analysisJobs = new Map<string, Promise<SourceKnowledgeDrafts>>()
 
   constructor(
     private database: ZhijiDatabase,
@@ -247,10 +254,219 @@ ${memoryContext}`
     }
   }
 
+  async createSourceKnowledgeDrafts(input: {
+    sourceId: string
+    limit?: number
+  }): Promise<SourceKnowledgeDrafts> {
+    return this.refreshSourceKnowledgeDrafts(input)
+  }
+
+  async refreshSourceKnowledgeDrafts(input: {
+    sourceId: string
+    limit?: number
+    interaction?: { question: string; answer: string; selectedText?: string | null }
+  }): Promise<SourceKnowledgeDrafts> {
+    const previousJob = this.analysisJobs.get(input.sourceId)
+    const job = (previousJob ? previousJob.catch(() => this.database.getSourceAnalysis(input.sourceId)) : Promise.resolve())
+      .then(() => this.generateSourceKnowledgeDrafts(input))
+    this.analysisJobs.set(input.sourceId, job)
+    try {
+      return await job
+    } catch (error) {
+      const current = this.database.getSourceAnalysis(input.sourceId)
+      this.database.saveSourceAnalysis({
+        ...current,
+        sourceId: input.sourceId,
+        status: 'failed',
+        error: this.errorMessage(error),
+        updatedAt: new Date().toISOString()
+      })
+      throw error
+    } finally {
+      if (this.analysisJobs.get(input.sourceId) === job) this.analysisJobs.delete(input.sourceId)
+    }
+  }
+
+  private async generateSourceKnowledgeDrafts(input: {
+    sourceId: string
+    limit?: number
+    interaction?: { question: string; answer: string; selectedText?: string | null }
+  }): Promise<SourceKnowledgeDrafts> {
+    const source = this.database.getSourceDetail(input.sourceId)
+    if (!source) throw new Error('当前信息源不存在')
+    if (source.status !== 'ready' || !source.content.trim()) {
+      throw new Error('请先保存离线版，再让 AI 整理整篇知识点')
+    }
+    if (!this.keyStore.has()) {
+      return this.database.saveSourceAnalysis({
+        ...this.database.getSourceAnalysis(source.id),
+        sourceId: source.id,
+        status: 'waiting-ai',
+        error: '整理整篇知识点需要 AI，请先在设置中配置 API Key',
+        updatedAt: new Date().toISOString()
+      })
+    }
+
+    const limit = Math.round(clamp(Number(input.limit ?? 6), 3, 10))
+    const previous = this.database.getSourceAnalysis(source.id)
+    this.database.saveSourceAnalysis({
+      ...previous,
+      sourceId: source.id,
+      status: 'analyzing',
+      error: null,
+      updatedAt: new Date().toISOString()
+    })
+    const existingCards = this.database.listCards(120).map((card) => ({
+      id: card.id,
+      title: card.title,
+      aliases: card.aliases,
+      summary: card.summary
+    }))
+    const sourceContent = source.content.slice(0, 60_000)
+    const previousDrafts = previous.drafts.map((draft) => ({
+      ...draft,
+      body: draft.body.slice(0, 4_000)
+    }))
+    const completion = await this.client().chat.completions.create({
+      model: this.getSettings().model,
+      response_format: { type: 'json_object' },
+      messages: [
+        {
+          role: 'system',
+          content: `你是“知迹”的知识整理助手。用户已经完整读过一篇来源，现在需要你提出候选知识卡，由用户最终确认。
+
+只输出 JSON：
+{
+  "suggestedTitle": "适合知识库检索的中文内容标题",
+  "cards": [
+    {
+      "title": "唯一、具体、可长期复用的原子知识点名称",
+      "aliases": ["英文全称或常见别名"],
+      "body": "Markdown 正文：先用一句话说清概念，再说明核心机制、价值与必要边界",
+      "relationTitles": ["与它直接相关的其他知识点名称"],
+      "sourceQuote": "能在原文中逐字找到、最能支撑这张卡的短摘录",
+      "confidence": 0到1之间的数字
+    }
+  ]
+}
+
+整理规则：
+1. 最多输出 ${limit} 张，宁缺毋滥；不要把文章摘要、作者观点清单或章节标题当成知识卡。
+2. 一张卡只讲一个可以在未来其他来源中再次出现的知识点。
+3. 只使用来源明确支持的内容；来源没说的结论不要补写。
+4. 名称优先使用稳定术语，如 P-EAGLE、并行草稿生成，而不是“本文介绍的方法”。
+5. sourceQuote 必须来自原文，控制在 15 到 180 字；不要改写。
+6. 如果候选与已有卡相同，title 优先沿用已有卡名称；系统会在下一步建议合并。
+7. 对纯图片或视频来源，只依据已保存的文案、字幕和 OCR 文本整理。
+8. suggestedTitle 用于知识库检索：原题若已准确、具体就原样保留；只有域名、平台后缀、夸张口语或无法说明主题时才改写。不要在末尾添加“小红书”“微信公众号”“抖音”。`
+        },
+        {
+          role: 'user',
+          content: `来源标题：${source.title}
+来源平台：${source.platform}
+
+已有知识卡（用于统一命名和识别重复）：
+${JSON.stringify(existingCards)}
+
+此前已生成的本篇候选（更新时尽量保留稳定名称）：
+${JSON.stringify(previousDrafts)}
+
+${input.interaction ? `本次阅读互动（把有价值的新理解合并进相关候选，不要仅因提问就强行新建卡）：\n选中文字：${input.interaction.selectedText ?? '无'}\n问题：${input.interaction.question}\nAI 讲解：${input.interaction.answer}` : '这是首次后台整理。'}
+
+已归档全文：
+${sourceContent}`
+        }
+      ]
+    })
+
+    const payload = this.parseSourceDrafts(completion.choices[0]?.message?.content ?? '{}')
+    const rawCards = Array.isArray(payload.cards) ? payload.cards : []
+    const seenTitles = new Set<string>()
+    const drafts = rawCards.flatMap((value): KnowledgeCardDraft[] => {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return []
+      const card = value as Record<string, unknown>
+      const title = typeof card.title === 'string' ? card.title.trim().slice(0, 100) : ''
+      const body = typeof card.body === 'string' ? card.body.trim().slice(0, 12_000) : ''
+      if (!title || !body || seenTitles.has(title.toLocaleLowerCase())) return []
+      seenTitles.add(title.toLocaleLowerCase())
+      const aliases = Array.isArray(card.aliases)
+        ? card.aliases.filter((alias): alias is string => typeof alias === 'string').map((alias) => alias.trim()).filter(Boolean)
+        : []
+      const quoteInput = typeof card.sourceQuote === 'string' ? card.sourceQuote.trim() : ''
+      const anchor = this.anchorForText(source.id, quoteInput || title)
+      const existing = this.database.suggestExistingCard(title, aliases)
+      return [{
+        title,
+        aliases: [...new Set(aliases)].slice(0, 8),
+        body,
+        relationTitles: Array.isArray(card.relationTitles)
+          ? card.relationTitles.filter((relation): relation is string => typeof relation === 'string').map((relation) => relation.trim()).filter(Boolean).slice(0, 12)
+          : [],
+        sourceId: source.id,
+        anchor,
+        suggestedExistingCardId: existing?.id ?? null,
+        suggestedExistingCardTitle: existing?.title ?? null,
+        confidence: clamp(Number(card.confidence ?? 0.75), 0, 1)
+      }]
+    }).slice(0, limit)
+
+    const suggestedTitle = this.normalizeSuggestedTitle(payload.suggestedTitle, source.title)
+    const result = this.database.saveSourceAnalysis({
+      sourceId: source.id,
+      suggestedTitle,
+      status: 'ready',
+      error: null,
+      updatedAt: new Date().toISOString(),
+      drafts
+    })
+    if (suggestedTitle && suggestedTitle !== source.title) {
+      this.database.updateSource(source.id, { title: suggestedTitle, content: source.content })
+    }
+    return result
+  }
+
+  getSourceKnowledgeDrafts(sourceId: string): SourceKnowledgeDrafts {
+    return this.database.getSourceAnalysis(sourceId)
+  }
+
+  startSourceKnowledgeDrafts(sourceId: string, limit = 6): void {
+    const source = this.database.getSourceDetail(sourceId)
+    if (!source || source.status !== 'ready' || !source.content.trim()) return
+    const current = this.database.getSourceAnalysis(sourceId)
+    if (current.status === 'analyzing' || current.status === 'ready' || this.analysisJobs.has(sourceId)) return
+    void this.refreshSourceKnowledgeDrafts({ sourceId, limit }).catch(() => undefined)
+  }
+
+  resumeSourceKnowledgeDrafts(): void {
+    for (const source of this.database.listSources(200)) {
+      const analysis = this.database.getSourceAnalysis(source.id)
+      if (source.status === 'ready' && ['idle', 'waiting-ai', 'failed'].includes(analysis.status)) {
+        this.startSourceKnowledgeDrafts(source.id)
+      }
+    }
+  }
+
   private client(): OpenAI {
     const key = this.keyStore.get()
     if (!key) throw new Error('尚未配置 API Key，请先在设置中连接 DeepSeek 或其他兼容服务')
-    return new OpenAI({ apiKey: key, baseURL: this.getSettings().baseUrl })
+    return new OpenAI({ apiKey: key, baseURL: this.configuredBaseUrl() })
+  }
+
+  private configuredBaseUrl(): string {
+    return process.env.NODE_ENV === 'test' && process.env.ZHIJI_AI_BASE_URL
+      ? process.env.ZHIJI_AI_BASE_URL
+      : this.getSettings().baseUrl
+  }
+
+  private normalizeSuggestedTitle(value: unknown, originalTitle: string): string | null {
+    if (typeof value !== 'string') return null
+    const cleaned = value
+      .replace(/\s*[-|_]\s*(小红书|微信公众号|微信公众平台|抖音).*$/i, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 100)
+    if (!cleaned || /^(mp\.weixin\.qq\.com|v\.douyin\.com|www\.xiaohongshu\.com)$/i.test(cleaned)) return null
+    return cleaned === originalTitle ? originalTitle : cleaned
   }
 
   private anchorForText(sourceId: string, selectedText: string): SourceAnchor {
@@ -296,6 +512,10 @@ ${memoryContext}`
         return {}
       }
     }
+  }
+
+  private parseSourceDrafts(content: string): SourceDraftPayload {
+    return this.parseDraft(content) as SourceDraftPayload
   }
 
   private errorMessage(error: unknown): string {

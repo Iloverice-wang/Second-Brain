@@ -208,7 +208,9 @@ const registerIpc = (): void => {
     await services.browser.waitUntilReady()
     const contents = services.browser.webContents()
     if (!contents) throw new Error('原始网页尚未打开')
-    return services.sources.archiveWebSource(sourceId, contents)
+    const archived = await services.sources.archiveWebSource(sourceId, contents)
+    services.ai.startSourceKnowledgeDrafts(sourceId)
+    return archived
   })
   handle('sources:remove', (_event, id: string) => {
     const services = requireServices()
@@ -223,6 +225,19 @@ const registerIpc = (): void => {
     'cards:create-draft',
     (_event, input: { sourceId: string; selectedText: string; question?: string }) =>
       requireServices().ai.createCardDraft(input)
+  )
+  handle(
+    'cards:create-source-drafts',
+    (_event, input: { sourceId: string; limit?: number }) =>
+      requireServices().ai.createSourceKnowledgeDrafts(input)
+  )
+  handle('cards:get-source-drafts', (_event, sourceId: string) =>
+    requireServices().ai.getSourceKnowledgeDrafts(sourceId)
+  )
+  handle(
+    'cards:refresh-source-drafts',
+    (_event, input: { sourceId: string; limit?: number; interaction?: { question: string; answer: string; selectedText?: string | null } }) =>
+      requireServices().ai.refreshSourceKnowledgeDrafts(input)
   )
   handle(
     'cards:save-draft',
@@ -318,6 +333,7 @@ app.whenReady().then(() => {
   const ocr = new OcrService()
   sources = new SourceService(database, ocr)
   ai = new AiService(database, new ApiKeyStore())
+  ai.resumeSourceKnowledgeDrafts()
   backup = new BackupService(database, sources.sourceRoot)
   weixin = new WeixinInboxService(database, (count) => {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('inbox:changed', count)

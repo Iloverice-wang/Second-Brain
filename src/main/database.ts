@@ -12,7 +12,9 @@ import type {
   ReviewRating,
   SearchResult,
   Source,
+  SourceAnalysisStatus,
   SourceDetail,
+  SourceKnowledgeDrafts,
   SourcePlatform
 } from '../shared/types'
 
@@ -167,6 +169,15 @@ export class ZhijiDatabase {
         source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
         started_at TEXT NOT NULL,
         completed_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS source_analysis_drafts (
+        source_id TEXT PRIMARY KEY REFERENCES sources(id) ON DELETE CASCADE,
+        suggested_title TEXT,
+        status TEXT NOT NULL DEFAULT 'idle',
+        drafts_json TEXT NOT NULL DEFAULT '[]',
+        error TEXT,
+        updated_at TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS inbox_items (
@@ -354,6 +365,58 @@ export class ZhijiDatabase {
       )
 
     if (update.content !== undefined) this.indexSource(id, next.title, update.content)
+  }
+
+  getSourceAnalysis(sourceId: string): SourceKnowledgeDrafts {
+    const row = this.db
+      .prepare('SELECT * FROM source_analysis_drafts WHERE source_id = ?')
+      .get(sourceId) as Row | undefined
+    if (!row) {
+      return {
+        sourceId,
+        suggestedTitle: null,
+        status: 'idle',
+        error: null,
+        updatedAt: '',
+        drafts: []
+      }
+    }
+    let drafts: KnowledgeCardDraft[] = []
+    try {
+      const parsed = JSON.parse(stringValue(row.drafts_json))
+      if (Array.isArray(parsed)) drafts = parsed as KnowledgeCardDraft[]
+    } catch {
+      drafts = []
+    }
+    return {
+      sourceId,
+      suggestedTitle: nullableString(row.suggested_title),
+      status: stringValue(row.status) as SourceAnalysisStatus,
+      error: nullableString(row.error),
+      updatedAt: stringValue(row.updated_at),
+      drafts
+    }
+  }
+
+  saveSourceAnalysis(input: SourceKnowledgeDrafts): SourceKnowledgeDrafts {
+    this.db.prepare(
+      `INSERT INTO source_analysis_drafts(source_id, suggested_title, status, drafts_json, error, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(source_id) DO UPDATE SET
+         suggested_title = excluded.suggested_title,
+         status = excluded.status,
+         drafts_json = excluded.drafts_json,
+         error = excluded.error,
+         updated_at = excluded.updated_at`
+    ).run(
+      input.sourceId,
+      input.suggestedTitle,
+      input.status,
+      JSON.stringify(input.drafts),
+      input.error,
+      input.updatedAt || now()
+    )
+    return this.getSourceAnalysis(input.sourceId)
   }
 
   private indexSource(sourceId: string, title: string, content: string): void {

@@ -26,12 +26,14 @@ import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import type {
   BrowserState,
+  CardDecision,
   ChatEvent,
   ChatMessage,
   KnowledgeCard,
   KnowledgeCardDraft,
   Source,
-  SourceDetail
+  SourceDetail,
+  SourceKnowledgeDrafts
 } from '../../../shared/types'
 import { errorMessage, formatDate, highlightKnowledgeTerms, platformLabel } from '../utils'
 
@@ -41,6 +43,7 @@ interface Props {
   onOpenSource: (source: Source | string, quote?: string | null) => void
   onOpenCard: (card: KnowledgeCard | string) => void
   onBack: () => void
+  onOpenSettings: () => void
   notify: (message: string, tone?: 'neutral' | 'success' | 'error') => void
 }
 
@@ -50,6 +53,14 @@ const emptyBrowserState: BrowserState = {
   canGoBack: false,
   canGoForward: false,
   loading: false
+}
+
+interface CompletionCandidate {
+  id: string
+  draft: KnowledgeCardDraft
+  decision: CardDecision
+  selected: boolean
+  expanded: boolean
 }
 
 const findTextRange = (root: HTMLElement, quote: string): Range | null => {
@@ -101,7 +112,7 @@ const findTextRange = (root: HTMLElement, quote: string): Range | null => {
   return range
 }
 
-export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, notify }: Props) {
+export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, onOpenSettings, notify }: Props) {
   const [source, setSource] = useState<SourceDetail | null>(null)
   const [viewMode, setViewMode] = useState<'original' | 'reader'>('reader')
   const [browserState, setBrowserState] = useState<BrowserState>(emptyBrowserState)
@@ -118,9 +129,18 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
   const [completing, setCompleting] = useState(false)
   const [completionOpen, setCompletionOpen] = useState(false)
   const [completionIds, setCompletionIds] = useState<Set<string>>(new Set())
+  const [completionCandidates, setCompletionCandidates] = useState<CompletionCandidate[]>([])
+  const [organizing, setOrganizing] = useState(false)
+  const [organizeAttempted, setOrganizeAttempted] = useState(false)
+  const [organizeError, setOrganizeError] = useState<string | null>(null)
+  const [sourceAnalysis, setSourceAnalysis] = useState<SourceKnowledgeDrafts | null>(null)
   const browserHostRef = useRef<HTMLDivElement>(null)
   const readerRef = useRef<HTMLDivElement>(null)
   const chatEndRef = useRef<HTMLDivElement>(null)
+  const pendingInteractionRef = useRef<{ question: string; selectedText: string | null } | null>(null)
+  const streamingAnswerRef = useRef('')
+  const analysisRequestedRef = useRef<string | null>(null)
+  const autoArchiveRequestedRef = useRef<string | null>(null)
 
   const loadSource = useCallback(async () => {
     const detail = await window.zhiji.getSource(sourceId)
@@ -130,11 +150,40 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     setMessages([])
     setDraft(null)
     setSessionCards([])
+    setCompletionCandidates([])
+    setOrganizeAttempted(false)
+    setOrganizeError(null)
+    setSourceAnalysis(null)
+    analysisRequestedRef.current = null
   }, [initialQuote, sourceId])
 
   useEffect(() => {
     void loadSource().catch((error) => notify(errorMessage(error), 'error'))
   }, [loadSource, notify])
+
+  useEffect(() => {
+    if (!source || source.status !== 'ready' || !source.content.trim()) return
+    let disposed = false
+    const loadAnalysis = async (): Promise<void> => {
+      const result = await window.zhiji.getSourceKnowledgeDrafts(source.id)
+      if (disposed) return
+      setSourceAnalysis(result)
+      if (result.suggestedTitle && result.suggestedTitle !== source.title) {
+        const refreshed = await window.zhiji.getSource(source.id)
+        if (!disposed && refreshed) setSource(refreshed)
+      }
+      if (result.status === 'idle' && analysisRequestedRef.current !== source.id) {
+        analysisRequestedRef.current = source.id
+        void window.zhiji.refreshSourceKnowledgeDrafts({ sourceId: source.id, limit: 6 }).catch(() => undefined)
+      }
+    }
+    void loadAnalysis().catch(() => undefined)
+    const timer = window.setInterval(() => void loadAnalysis().catch(() => undefined), 1800)
+    return () => {
+      disposed = true
+      window.clearInterval(timer)
+    }
+  }, [source?.id, source?.status, source?.content])
 
   useEffect(() => {
     if (!source || viewMode !== 'original' || !source.url) {
@@ -143,7 +192,22 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     }
     void window.zhiji
       .showBrowser(source.id)
-      .then(setBrowserState)
+      .then(async (state) => {
+        setBrowserState(state)
+        if (source.status !== 'pending' || autoArchiveRequestedRef.current === source.id) return
+        autoArchiveRequestedRef.current = source.id
+        setArchiving(true)
+        await new Promise((resolve) => window.setTimeout(resolve, source.platform === 'wechat' ? 500 : 1400))
+        try {
+          const archived = await window.zhiji.archiveCurrentSource(source.id)
+          setSource(archived)
+          notify('已自动保存原文，AI 正在后台整理标题和知识候选', 'success')
+        } catch (error) {
+          notify(`自动归档未完成：${errorMessage(error)}。页面准备好后可点“重新归档”。`, 'neutral')
+        } finally {
+          setArchiving(false)
+        }
+      })
       .catch((error) => notify(errorMessage(error), 'error'))
     return () => {
       void window.zhiji.hideBrowser()
@@ -176,6 +240,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     const unsubscribe = window.zhiji.onChatEvent((event: ChatEvent) => {
       if (!streamingId || event.conversationId !== streamingId) return
       if (event.type === 'chunk' && event.content) {
+        streamingAnswerRef.current += event.content
         setMessages((current) =>
           current.map((message) =>
             message.id === event.conversationId
@@ -184,7 +249,20 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
           )
         )
       }
-      if (event.type === 'done') setStreamingId(null)
+      if (event.type === 'done') {
+        const interaction = pendingInteractionRef.current
+        const answer = streamingAnswerRef.current
+        setStreamingId(null)
+        pendingInteractionRef.current = null
+        streamingAnswerRef.current = ''
+        if (source && interaction && answer.trim()) {
+          void window.zhiji.refreshSourceKnowledgeDrafts({
+            sourceId: source.id,
+            limit: 6,
+            interaction: { ...interaction, answer }
+          }).catch(() => undefined)
+        }
+      }
       if (event.type === 'error') {
         setStreamingId(null)
         setMessages((current) =>
@@ -197,7 +275,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
       }
     })
     return unsubscribe
-  }, [streamingId])
+  }, [source, streamingId])
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ block: 'end', behavior: 'smooth' })
@@ -285,12 +363,14 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     }
     setMessages((current) => [...current, userMessage, assistantMessage])
     setStreamingId(conversationId)
+    streamingAnswerRef.current = ''
     const request = {
       conversationId,
       sourceId: source.id,
       question: question.trim(),
       selectedText: selectedText || null
     }
+    pendingInteractionRef.current = { question: request.question, selectedText: request.selectedText }
     setQuestion('')
     setSelectedText('')
     await window.zhiji.sendChat(request)
@@ -300,6 +380,8 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     if (!streamingId) return
     await window.zhiji.cancelChat(streamingId)
     setStreamingId(null)
+    streamingAnswerRef.current = ''
+    pendingInteractionRef.current = null
   }
 
   const prepareDraft = async (message: ChatMessage, element: HTMLElement): Promise<void> => {
@@ -350,28 +432,89 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     }
   }
 
-  const showCompletion = (): void => {
-    const suggested = new Set([
-      ...sessionCards.map((card) => card.id),
-      ...(source?.relatedCards.map((card) => card.id) ?? [])
-    ])
-    setCompletionIds(suggested)
-    setCompletionOpen(true)
+  const organizeSourceKnowledge = async (): Promise<void> => {
+    if (!source || organizing) return
+    if (source.status !== 'ready' || !source.content.trim()) {
+      setOrganizeError('先点击右上角“保存离线版”，AI 才能依据完整的本地正文整理知识点。')
+      setOrganizeAttempted(true)
+      return
+    }
+    setOrganizing(true)
+    setOrganizeError(null)
+    setOrganizeAttempted(true)
+    try {
+      let result = await window.zhiji.getSourceKnowledgeDrafts(source.id)
+      if (result.status !== 'ready') {
+        result = await window.zhiji.refreshSourceKnowledgeDrafts({ sourceId: source.id, limit: 6 })
+      }
+      if (result.status === 'waiting-ai' || result.status === 'failed') {
+        throw new Error(result.error || '暂时无法整理知识点')
+      }
+      const sessionIds = new Set(sessionCards.map((card) => card.id))
+      const candidates = await Promise.all(result.drafts
+        .filter((entry) => !entry.suggestedExistingCardId || !sessionIds.has(entry.suggestedExistingCardId))
+        .map(async (entry, index): Promise<CompletionCandidate> => {
+          let nextDraft = entry
+          if (entry.suggestedExistingCardId) {
+            const existing = await window.zhiji.getCard(entry.suggestedExistingCardId)
+            if (existing && !entry.body.includes(existing.body)) {
+              nextDraft = { ...entry, body: `${existing.body}\n\n## 本篇补充\n\n${entry.body}` }
+            }
+          }
+          return {
+            id: `${source.id}-${index}-${crypto.randomUUID()}`,
+            draft: nextDraft,
+            decision: nextDraft.suggestedExistingCardId ? 'supplement' : 'create',
+            selected: true,
+            expanded: false
+          }
+        }))
+      setCompletionCandidates(candidates)
+      setSourceAnalysis(result)
+    } catch (error) {
+      setOrganizeError(errorMessage(error))
+    } finally {
+      setOrganizing(false)
+    }
   }
 
-  const completeLearning = async (): Promise<void> => {
+  const showCompletion = (): void => {
+    setCompletionIds(new Set(sessionCards.map((card) => card.id)))
+    setCompletionOpen(true)
+    if (viewMode === 'original' && source?.html) setViewMode('reader')
+    if (!organizeAttempted) void organizeSourceKnowledge()
+  }
+
+  const completeLearning = async (includeSelected = true): Promise<void> => {
     if (!source) return
     setCompleting(true)
     try {
-      await window.zhiji.completeLearning({ sourceId: source.id, cardIds: [...completionIds] })
+      const savedCardIds = includeSelected ? [...completionIds] : []
+      for (const candidate of includeSelected ? completionCandidates.filter((entry) => entry.selected) : []) {
+        const card = await window.zhiji.saveCardDraft({
+          decision: candidate.decision,
+          cardId: candidate.decision === 'supplement' ? candidate.draft.suggestedExistingCardId ?? undefined : undefined,
+          draft: candidate.draft
+        })
+        savedCardIds.push(card.id)
+      }
+      const uniqueCardIds = [...new Set(savedCardIds)]
+      await window.zhiji.completeLearning({ sourceId: source.id, cardIds: uniqueCardIds })
       setCompletionOpen(false)
-      notify(`本次学习完成，记录了 ${completionIds.size} 个知识点`, 'success')
+      setSessionCards([])
+      setCompletionCandidates([])
+      setOrganizeAttempted(false)
+      const refreshed = await window.zhiji.getSource(source.id)
+      if (refreshed) setSource(refreshed)
+      notify(uniqueCardIds.length ? `本次学习完成，记录了 ${uniqueCardIds.length} 个知识点` : '已记录本次阅读，没有生成知识卡', 'success')
     } catch (error) {
       notify(errorMessage(error), 'error')
     } finally {
       setCompleting(false)
     }
   }
+
+  const selectedKnowledgeCount = completionIds.size + completionCandidates.filter((entry) => entry.selected).length
 
   if (!source) {
     return <div className="center-empty"><LoaderCircle className="spin" size={28} /><p>正在打开学习现场…</p></div>
@@ -410,8 +553,12 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
           )}
         </div>
         <button className="finish-learning-button" onClick={showCompletion}>
-          <CheckCircle2 size={17} />
-          完成本次学习
+          <Sparkles size={17} />
+          {sourceAnalysis?.status === 'analyzing'
+            ? 'AI 正在整理…'
+            : sourceAnalysis?.status === 'ready'
+              ? `查看 ${sourceAnalysis.drafts.length} 个候选`
+              : '整理并完成'}
         </button>
       </aside>
 
@@ -488,16 +635,13 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
               <div className="completion-heading">
                 <div>
                   <p className="eyebrow">由你确认</p>
-                  <h2>这次真正学到了什么？</h2>
+                  <h2>整理这次学到的知识</h2>
                 </div>
                 <button className="icon-button" onClick={() => setCompletionOpen(false)}><X size={17} /></button>
               </div>
-              <p className="completion-note">只有勾选的知识点会增加一次学习记录。</p>
-              <div className="completion-list">
-                {[...new Map([
-                  ...source.relatedCards.map((card) => [card.id, card] as const),
-                  ...sessionCards.map((card) => [card.id, card] as const),
-                ]).values()].map((card) => {
+              <p className="completion-note">AI 只提出候选。只有你勾选并确认的内容才会写进第二大脑。</p>
+              <div className="completion-list knowledge-candidate-list">
+                {sessionCards.map((card) => {
                   const checked = completionIds.has(card.id)
                   return (
                     <button
@@ -511,15 +655,81 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
                       })}
                     >
                       {checked ? <CheckCircle2 size={18} /> : <Circle size={18} />}
-                      <span><strong>{card.title}</strong><small>目前学过 {card.learningCount} 次</small></span>
+                      <span><strong>{card.title}</strong><small>你在陪读对话中保存 · 目前学过 {card.learningCount} 次</small></span>
                     </button>
                   )
                 })}
+                {organizing && (
+                  <div className="organizing-state">
+                    <LoaderCircle className="spin" size={19} />
+                    <span><strong>正在通读本篇并整理候选…</strong><small>会识别 3–6 个可长期复用的原子知识点</small></span>
+                  </div>
+                )}
+                {!organizing && organizeError && (
+                  <div className="organize-message is-error">
+                    <MessageCircleQuestion size={18} />
+                    <span><strong>暂时无法自动整理</strong><small>{organizeError}</small></span>
+                    {organizeError.includes('API Key') ? (
+                      <button className="button ghost compact" onClick={onOpenSettings}>去设置</button>
+                    ) : (
+                      <button className="button ghost compact" onClick={() => void organizeSourceKnowledge()}>重试</button>
+                    )}
+                  </div>
+                )}
+                {!organizing && !organizeError && organizeAttempted && completionCandidates.length === 0 && sessionCards.length === 0 && (
+                  <div className="organize-message">
+                    <CheckCircle2 size={18} />
+                    <span><strong>没有可靠的候选知识点</strong><small>你仍可以只记录“这篇我读过”，不会创建空知识卡。</small></span>
+                  </div>
+                )}
+                {completionCandidates.map((candidate) => (
+                  <article key={candidate.id} className={`knowledge-candidate${candidate.selected ? ' is-selected' : ''}`}>
+                    <div className="candidate-summary">
+                      <button
+                        className="candidate-check"
+                        aria-label={candidate.selected ? `取消选择 ${candidate.draft.title}` : `选择 ${candidate.draft.title}`}
+                        onClick={() => setCompletionCandidates((current) => current.map((entry) => entry.id === candidate.id ? { ...entry, selected: !entry.selected } : entry))}
+                      >
+                        {candidate.selected ? <CheckCircle2 size={18} /> : <Circle size={18} />}
+                      </button>
+                      <button
+                        className="candidate-main"
+                        onClick={() => setCompletionCandidates((current) => current.map((entry) => entry.id === candidate.id ? { ...entry, expanded: !entry.expanded } : entry))}
+                      >
+                        <span>
+                          <strong>{candidate.draft.title}</strong>
+                          <small>{candidate.decision === 'supplement' ? `补充已有卡「${candidate.draft.suggestedExistingCardTitle}」` : '新建知识卡'} · {Math.round(candidate.draft.confidence * 100)}% 可信</small>
+                        </span>
+                        <ChevronRight className={candidate.expanded ? 'is-rotated' : ''} size={16} />
+                      </button>
+                    </div>
+                    {candidate.expanded && (
+                      <div className="candidate-editor">
+                        {candidate.draft.suggestedExistingCardId && (
+                          <div className="decision-switch candidate-decision">
+                            <button className={candidate.decision === 'supplement' ? 'is-active' : ''} onClick={() => setCompletionCandidates((current) => current.map((entry) => entry.id === candidate.id ? { ...entry, decision: 'supplement' } : entry))}>补充已有</button>
+                            <button className={candidate.decision === 'create' ? 'is-active' : ''} onClick={() => setCompletionCandidates((current) => current.map((entry) => entry.id === candidate.id ? { ...entry, decision: 'create' } : entry))}>另建新卡</button>
+                          </div>
+                        )}
+                        <label className="field"><span>知识点名称</span><input value={candidate.draft.title} onChange={(event) => setCompletionCandidates((current) => current.map((entry) => entry.id === candidate.id ? { ...entry, draft: { ...entry.draft, title: event.target.value } } : entry))} /></label>
+                        <label className="field"><span>知识正文</span><textarea value={candidate.draft.body} onChange={(event) => setCompletionCandidates((current) => current.map((entry) => entry.id === candidate.id ? { ...entry, draft: { ...entry.draft, body: event.target.value } } : entry))} /></label>
+                        {candidate.draft.anchor?.quote && <blockquote>{candidate.draft.anchor.quote}</blockquote>}
+                      </div>
+                    )}
+                  </article>
+                ))}
               </div>
-              <button className="button primary full" onClick={() => void completeLearning()} disabled={completing}>
+              <div className="completion-actions">
+                <button className="button ghost" onClick={() => void completeLearning(false)} disabled={completing || organizing}>只记录读过</button>
+                <button
+                  className="button primary"
+                  onClick={() => void completeLearning()}
+                  disabled={completing || organizing || selectedKnowledgeCount === 0 || completionCandidates.some((entry) => entry.selected && (!entry.draft.title.trim() || !entry.draft.body.trim()))}
+                >
                 {completing ? <LoaderCircle className="spin" size={16} /> : <Check size={16} />}
-                确认完成，记录 {completionIds.size} 个知识点
-              </button>
+                  确认写入 {selectedKnowledgeCount} 个知识点
+                </button>
+              </div>
             </aside>
           )}
         </div>

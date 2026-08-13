@@ -43,6 +43,8 @@ export default function App() {
   const [toast, setToast] = useState<Toast | null>(null)
   const [inboxCount, setInboxCount] = useState(0)
 
+  const goToSettings = useCallback(() => setRoute('settings'), [])
+
   const notify = useCallback((message: string, tone: Toast['tone'] = 'neutral') => {
     const next = { id: Date.now(), message, tone }
     setToast(next)
@@ -141,6 +143,7 @@ export default function App() {
             onOpenSource={openSource}
             onOpenCard={openCard}
             onBack={() => setRoute('home')}
+            onOpenSettings={goToSettings}
             notify={notify}
           />
         )}

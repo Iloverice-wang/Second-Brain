@@ -1,6 +1,6 @@
 import { test, expect, _electron as electron } from '@playwright/test'
 import { createServer } from 'node:http'
-import { mkdirSync, rmSync } from 'node:fs'
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { ZhijiDatabase } from '../../src/main/database'
 
@@ -42,9 +42,7 @@ test('imports, archives, reads, and remembers a local article', async () => {
     await page.getByLabel('信息源链接').fill(`http://127.0.0.1:${address.port}/article`)
     await page.getByRole('button', { name: '打开', exact: true }).click()
     await expect(page.getByRole('button', { name: '保存离线版' })).toBeVisible({ timeout: 15_000 })
-
-    await page.getByRole('button', { name: '保存离线版' }).click()
-    await expect(page.getByText('正文、图片和页面快照已保存到本地')).toBeVisible({ timeout: 20_000 })
+    await expect(page.getByText(/已自动保存原文/)).toBeVisible({ timeout: 20_000 })
     await page.getByRole('button', { name: '阅读模式' }).click()
     await expect(page.locator('.reader-article')).toContainText('CUDA Graph 会把一组 GPU 操作记录成可重复提交的图')
 
@@ -119,5 +117,77 @@ test('shows phone deliveries in a quiet waiting inbox', async () => {
     await page.screenshot({ path: join(process.cwd(), 'test-results', 'settings-weixin.png'), fullPage: true })
   } finally {
     await electronApp.close()
+  }
+})
+
+test('offers whole-source knowledge candidates before completing a read', async () => {
+  const dataDirectory = join(process.cwd(), 'test-results', 'electron-organize-data')
+  rmSync(dataDirectory, { recursive: true, force: true })
+  mkdirSync(dataDirectory, { recursive: true })
+  const database = new ZhijiDatabase(join(dataDirectory, 'zhiji.sqlite'))
+  const source = database.createSource({ kind: 'text', platform: 'local', title: '投机解码学习材料' })
+  const sourceDirectory = join(dataDirectory, 'sources', source.id)
+  mkdirSync(sourceDirectory, { recursive: true })
+  const textPath = join(sourceDirectory, 'article.txt')
+  const articlePath = join(sourceDirectory, 'article.html')
+  const sourceText = '并行草稿生成会在一次前向中预测多个候选 Token。P-EAGLE、DFlash 和 DSpark 采用不同方式构建并行草稿。'
+  writeFileSync(textPath, sourceText, 'utf8')
+  writeFileSync(articlePath, '<p>并行草稿生成会在一次前向中预测多个候选 Token。</p><p>P-EAGLE、DFlash 和 DSpark 采用不同方式构建并行草稿。</p>', 'utf8')
+  database.updateSource(source.id, {
+    status: 'ready',
+    textPath,
+    archivedHtmlPath: articlePath,
+    content: sourceText
+  })
+  database.close()
+
+  const mockServer = createServer(async (request, response) => {
+    if (request.method !== 'POST') return void response.writeHead(404).end()
+    const chunks: Buffer[] = []
+    for await (const chunk of request) chunks.push(Buffer.from(chunk))
+    response.writeHead(200, { 'content-type': 'application/json' })
+    response.end(JSON.stringify({
+      id: 'knowledge-drafts', object: 'chat.completion', created: 0, model: 'test-model',
+      choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify({ suggestedTitle: '投机解码中的并行草稿生成', cards: [
+        { title: '并行草稿生成', aliases: ['Parallel Drafting'], body: '在一次前向中预测多个候选 Token。', relationTitles: ['投机解码'], sourceQuote: '并行草稿生成会在一次前向中预测多个候选 Token。', confidence: 0.95 },
+        { title: 'P-EAGLE', aliases: [], body: '一种并行草稿生成方法。', relationTitles: ['并行草稿生成'], sourceQuote: 'P-EAGLE、DFlash 和 DSpark', confidence: 0.84 }
+      ] }) } }]
+    }))
+  })
+  await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', resolve))
+  const address = mockServer.address()
+  if (!address || typeof address === 'string') throw new Error('Mock AI server did not start')
+
+  const electronApp = await electron.launch({
+    args: ['.', `--user-data-dir=${dataDirectory}`],
+    env: {
+      ...process.env,
+      NODE_ENV: 'test',
+      ZHIJI_AI_API_KEY: 'test-key',
+      ZHIJI_AI_BASE_URL: `http://localhost:${address.port}`,
+      ZHIJI_AI_MODEL: 'test-model'
+    }
+  })
+
+  try {
+    const page = await electronApp.firstWindow()
+    await page.getByRole('button', { name: '知识库', exact: true }).click()
+    await page.locator('.library-source-row .row-main').first().click()
+    await expect(page.getByRole('heading', { name: '投机解码中的并行草稿生成' })).toBeVisible({ timeout: 15_000 })
+    await expect(page.getByRole('button', { name: '查看 2 个候选' })).toBeVisible({ timeout: 15_000 })
+    await page.getByRole('button', { name: '查看 2 个候选' }).click()
+    await expect(page.getByRole('heading', { name: '整理这次学到的知识' })).toBeVisible()
+    await expect(page.getByText('并行草稿生成', { exact: true })).toBeVisible({ timeout: 15_000 })
+    await expect(page.getByText('P-EAGLE', { exact: true })).toBeVisible()
+    await expect(page.getByRole('button', { name: '确认写入 2 个知识点' })).toBeEnabled()
+    await page.screenshot({ path: join(process.cwd(), 'test-results', 'knowledge-candidates.png'), fullPage: true })
+    await page.getByRole('button', { name: '确认写入 2 个知识点' }).click()
+    await expect(page.getByText('本次学习完成，记录了 2 个知识点')).toBeVisible()
+    const result = await page.evaluate(async () => ({ cards: await window.zhiji.listCards(), dashboard: await window.zhiji.dashboard() }))
+    expect(result.cards).toHaveLength(2)
+    expect(result.dashboard.stats.learningCount).toBe(2)
+  } finally {
+    await electronApp.close()
+    await new Promise<void>((resolve) => mockServer.close(() => resolve()))
   }
 })

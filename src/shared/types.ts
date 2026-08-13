@@ -88,6 +88,17 @@ export interface KnowledgeCardDraft {
   confidence: number
 }
 
+export interface SourceKnowledgeDrafts {
+  sourceId: string
+  suggestedTitle: string | null
+  status: SourceAnalysisStatus
+  error: string | null
+  updatedAt: string
+  drafts: KnowledgeCardDraft[]
+}
+
+export type SourceAnalysisStatus = 'idle' | 'waiting-ai' | 'analyzing' | 'ready' | 'failed'
+
 export interface LearningSession {
   id: string
   sourceId: string
@@ -236,6 +247,16 @@ export interface ZhijiApi {
     selectedText: string
     question?: string
   }): Promise<KnowledgeCardDraft>
+  createSourceKnowledgeDrafts(input: {
+    sourceId: string
+    limit?: number
+  }): Promise<SourceKnowledgeDrafts>
+  getSourceKnowledgeDrafts(sourceId: string): Promise<SourceKnowledgeDrafts>
+  refreshSourceKnowledgeDrafts(input: {
+    sourceId: string
+    limit?: number
+    interaction?: { question: string; answer: string; selectedText?: string | null }
+  }): Promise<SourceKnowledgeDrafts>
   saveCardDraft(input: {
     decision: CardDecision
     cardId?: string

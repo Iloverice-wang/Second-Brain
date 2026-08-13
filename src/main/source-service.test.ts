@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -42,6 +42,74 @@ describe('source platform detection', () => {
     const result = service.createWebSource('7.21 复制打开抖音，看看【知识博主的作品】MTP 是什么 https://v.douyin.com/abc123/ 03/15')
     expect(result.source.url).toBe('https://v.douyin.com/abc123/')
     expect(result.source.platform).toBe('douyin')
+    database.close()
+  })
+})
+
+describe('generic web article archive', () => {
+  it('downloads lazy-loaded article images for the local reader', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'zhiji-web-images-'))
+    directories.push(root)
+    const database = new ZhijiDatabase(join(root, 'test.sqlite'))
+    const service = new SourceService(database, { available: () => false } as never, join(root, 'sources'))
+    const imported = service.createWebSource('https://example.com/article')
+    const html = `<!doctype html><html><head><title>图文文章</title></head><body><article><h1>图文文章</h1><p>这是一段足够长的正文，用来验证通用网页可以保存图片并在阅读模式中显示。正文内容会继续展开，以满足正文提取的最低长度要求。</p><img alt="架构图" src="data:image/svg+xml,placeholder" data-src="http://127.0.0.1/diagram.png"></article></body></html>`
+    const contents = {
+      savePage: vi.fn(async (path: string) => {
+        await import('node:fs/promises').then((fs) => fs.writeFile(path, html, 'utf8'))
+      }),
+      capturePage: vi.fn(async () => ({ toPNG: () => Buffer.from('png') })),
+      debugger: {
+        isAttached: () => false,
+        attach: vi.fn(() => { throw new Error('Use capturePage fallback') }),
+        detach: vi.fn(),
+        sendCommand: vi.fn()
+      },
+      executeJavaScriptInIsolatedWorld: vi.fn(async () => html),
+      getURL: () => imported.source.url,
+      session: {
+        fetch: vi.fn(async () => new Response(Buffer.from('diagram-bytes'), {
+          status: 200,
+          headers: { 'content-type': 'image/png' }
+        }))
+      }
+    }
+
+    const archived = await service.archiveWebSource(imported.source.id, contents as never)
+    expect(archived.html).toContain(`zhiji-asset://source/${imported.source.id}/images/01.png`)
+    expect(archived.html).not.toContain('data:image/svg+xml,placeholder')
+    expect(readFileSync(join(root, 'sources', imported.source.id, 'images', '01.png'), 'utf8')).toBe('diagram-bytes')
+    database.close()
+  })
+
+  it('keeps every lazy-loaded image in a WeChat-style article', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'zhiji-wechat-images-'))
+    directories.push(root)
+    const database = new ZhijiDatabase(join(root, 'test.sqlite'))
+    const service = new SourceService(database, { available: () => false } as never, join(root, 'sources'))
+    const imported = service.createWebSource('https://mp.weixin.qq.com/s/example')
+    const paragraph = '并行草稿生成可以把草稿阶段压缩成一次前向传播，从而减少逐 Token 生成的固定开销。'.repeat(5)
+    const html = `<!doctype html><html><head><title>微信公众号图文</title></head><body><article><h1>微信公众号图文</h1><p>${paragraph}</p><img alt="图一" data-src="https://mmbiz.qpic.cn/a/640?wx_fmt=png" src="data:image/svg+xml,placeholder"><img alt="图二" data-src="https://mmbiz.qpic.cn/b/640?wx_fmt=jpeg" src="data:image/svg+xml,placeholder"></article></body></html>`
+    const contents = {
+      savePage: vi.fn(async (path: string) => {
+        await import('node:fs/promises').then((fs) => fs.writeFile(path, html, 'utf8'))
+      }),
+      capturePage: vi.fn(async () => ({ toPNG: () => Buffer.from('png') })),
+      debugger: { isAttached: () => false, attach: vi.fn(() => { throw new Error('fallback') }), detach: vi.fn(), sendCommand: vi.fn() },
+      executeJavaScriptInIsolatedWorld: vi.fn(async () => html),
+      getURL: () => imported.source.url,
+      session: {
+        fetch: vi.fn(async (url: string) => new Response(Buffer.from(`image:${url}`), {
+          status: 200,
+          headers: { 'content-type': url.includes('jpeg') ? 'image/jpeg' : 'image/png' }
+        }))
+      }
+    }
+
+    const archived = await service.archiveWebSource(imported.source.id, contents as never)
+    expect(archived.html.match(/zhiji-asset:\/\/source\//g)).toHaveLength(2)
+    expect(archived.html).not.toContain('mmbiz.qpic.cn')
+    expect(readdirSync(join(root, 'sources', imported.source.id, 'images')).sort()).toEqual(['01.png', '02.jpg'])
     database.close()
   })
 })
