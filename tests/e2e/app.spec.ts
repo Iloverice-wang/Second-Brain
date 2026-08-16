@@ -402,6 +402,8 @@ test('searches, downloads, and reads an open paper as a clean English PDF and st
       }))
       element.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, composed: true, button: 0 }))
     })
+    await page.waitForTimeout(4_000)
+    await expect.poll(async () => page.evaluate(() => window.getSelection()?.toString().trim())).toBe('自投机解码动态选择退出层')
     await page.getByRole('button', { name: '引用选中' }).click()
     await expect(page.locator('.selection-context span')).toHaveText('自投机解码动态选择退出层')
 

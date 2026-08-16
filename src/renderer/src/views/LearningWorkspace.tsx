@@ -305,6 +305,91 @@ interface TextBoundary {
   offset: number
 }
 
+interface ReaderSelectionSnapshot {
+  text: string
+  start: number
+  end: number
+  prefix: string
+  suffix: string
+}
+
+interface ReaderTextIndex {
+  text: string
+  nodes: Array<{ node: Text; start: number; end: number }>
+}
+
+const readerTextIndex = (root: HTMLElement): ReaderTextIndex => {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+  const nodes: ReaderTextIndex['nodes'] = []
+  let text = ''
+  let current = walker.nextNode()
+  while (current) {
+    const node = current as Text
+    const value = node.nodeValue ?? ''
+    nodes.push({ node, start: text.length, end: text.length + value.length })
+    text += value
+    current = walker.nextNode()
+  }
+  return { text, nodes }
+}
+
+const rangeFromReaderOffsets = (root: HTMLElement, start: number, end: number): Range | null => {
+  const index = readerTextIndex(root)
+  const startEntry = index.nodes.find((entry) => start >= entry.start && start < entry.end)
+  const endEntry = index.nodes.find((entry) => end > entry.start && end <= entry.end)
+  if (!startEntry || !endEntry || end <= start) return null
+  try {
+    const range = document.createRange()
+    range.setStart(startEntry.node, start - startEntry.start)
+    range.setEnd(endEntry.node, end - endEntry.start)
+    return range
+  } catch {
+    return null
+  }
+}
+
+const snapshotReaderRange = (root: HTMLElement, range: Range): ReaderSelectionSnapshot | null => {
+  const index = readerTextIndex(root)
+  const startEntry = index.nodes.find((entry) => entry.node === range.startContainer)
+  const endEntry = index.nodes.find((entry) => entry.node === range.endContainer)
+  if (!startEntry || !endEntry) return null
+  const rawText = range.toString()
+  const text = rawText.trim()
+  if (!text) return null
+  const leadingWhitespace = rawText.indexOf(text)
+  const start = startEntry.start + range.startOffset + Math.max(0, leadingWhitespace)
+  const end = start + text.length
+  return {
+    text,
+    start,
+    end,
+    prefix: index.text.slice(Math.max(0, start - 48), start),
+    suffix: index.text.slice(end, end + 48)
+  }
+}
+
+const restoreReaderRange = (root: HTMLElement, snapshot: ReaderSelectionSnapshot): Range | null => {
+  const index = readerTextIndex(root)
+  let start = snapshot.start
+  if (index.text.slice(start, start + snapshot.text.length) !== snapshot.text) {
+    const context = `${snapshot.prefix}${snapshot.text}${snapshot.suffix}`
+    const contextStart = context ? index.text.indexOf(context) : -1
+    if (contextStart >= 0) {
+      start = contextStart + snapshot.prefix.length
+    } else {
+      const candidates: number[] = []
+      let cursor = index.text.indexOf(snapshot.text)
+      while (cursor >= 0) {
+        candidates.push(cursor)
+        cursor = index.text.indexOf(snapshot.text, cursor + 1)
+      }
+      if (!candidates.length) return null
+      start = candidates.sort((left, right) => Math.abs(left - snapshot.start) - Math.abs(right - snapshot.start))[0]
+    }
+  }
+  return rangeFromReaderOffsets(root, start, start + snapshot.text.length)
+}
+
 const textBoundaryAtPoint = (x: number, y: number, root: HTMLElement | null): TextBoundary | null => {
   if (!root) return null
   const position = document.caretPositionFromPoint?.(x, y)
@@ -373,6 +458,8 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
   const readerSelectionGestureRef = useRef(false)
   const readerSelectionLockedRef = useRef(false)
   const readerSelectionStartRef = useRef<TextBoundary | null>(null)
+  const readerSelectionSnapshotRef = useRef<ReaderSelectionSnapshot | null>(null)
+  const readerSelectionRestoringRef = useRef(false)
   const deferredPaperReadingRef = useRef<PaperReadingData | null | undefined>(undefined)
   const paperReadingRevisionRef = useRef('')
   const chatEndRef = useRef<HTMLDivElement>(null)
@@ -403,6 +490,22 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     commitPaperReading(deferred)
   }, [commitPaperReading])
 
+  const restoreLockedReaderSelection = useCallback((): void => {
+    if (!readerSelectionLockedRef.current || readerSelectionRestoringRef.current) return
+    const root = readerRef.current
+    const snapshot = readerSelectionSnapshotRef.current
+    if (!root || !snapshot || selectedTextInside(root) === snapshot.text) return
+    const range = restoreReaderRange(root, snapshot)
+    if (!range) return
+    readerSelectionRestoringRef.current = true
+    const selection = window.getSelection()
+    selection?.removeAllRanges()
+    selection?.addRange(range)
+    window.queueMicrotask(() => {
+      readerSelectionRestoringRef.current = false
+    })
+  }, [])
+
   const loadSource = useCallback(async () => {
     const detail = await window.zhiji.getSource(sourceId)
     if (!detail) throw new Error('信息源不存在')
@@ -428,6 +531,8 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     readerSelectionGestureRef.current = false
     readerSelectionLockedRef.current = false
     readerSelectionStartRef.current = null
+    readerSelectionSnapshotRef.current = null
+    readerSelectionRestoringRef.current = false
     deferredPaperReadingRef.current = undefined
     paperReadingRevisionRef.current = ''
     analysisRequestedRef.current = null
@@ -465,11 +570,30 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
       if (target instanceof Element && target.closest('[data-selection-action]')) return
       readerSelectionRef.current = ''
       readerSelectionLockedRef.current = false
+      readerSelectionSnapshotRef.current = null
       flushDeferredPaperReading()
     }
     document.addEventListener('pointerdown', releaseSelectionLock, true)
     return () => document.removeEventListener('pointerdown', releaseSelectionLock, true)
   }, [flushDeferredPaperReading])
+
+  useLayoutEffect(() => {
+    restoreLockedReaderSelection()
+  })
+
+  useEffect(() => {
+    let frame = 0
+    const preserveLockedSelection = (): void => {
+      if (!readerSelectionLockedRef.current || readerSelectionRestoringRef.current) return
+      window.cancelAnimationFrame(frame)
+      frame = window.requestAnimationFrame(restoreLockedReaderSelection)
+    }
+    document.addEventListener('selectionchange', preserveLockedSelection)
+    return () => {
+      window.cancelAnimationFrame(frame)
+      document.removeEventListener('selectionchange', preserveLockedSelection)
+    }
+  }, [restoreLockedReaderSelection])
 
   useEffect(() => {
     if (!source || source.status !== 'ready' || !source.content.trim()) return
@@ -707,18 +831,23 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     if (event.button !== 0) return
     readerSelectionRef.current = ''
     readerSelectionLockedRef.current = false
+    readerSelectionSnapshotRef.current = null
     readerSelectionGestureRef.current = true
     readerSelectionStartRef.current = textBoundaryAtPoint(event.clientX, event.clientY, readerRef.current)
   }
 
-  const settleReaderSelection = (text: string): void => {
+  const settleReaderSelection = (text: string, range: Range | null = null): void => {
     readerSelectionGestureRef.current = false
     readerSelectionStartRef.current = null
     if (text) {
       readerSelectionRef.current = text.slice(0, 12000)
+      const root = readerRef.current
+      const activeRange = range ?? (window.getSelection()?.rangeCount ? window.getSelection()?.getRangeAt(0) ?? null : null)
+      readerSelectionSnapshotRef.current = root && activeRange ? snapshotReaderRange(root, activeRange) : null
       readerSelectionLockedRef.current = true
       return
     }
+    readerSelectionSnapshotRef.current = null
     readerSelectionLockedRef.current = false
     flushDeferredPaperReading()
   }
@@ -733,21 +862,32 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
       selection?.removeAllRanges()
       selection?.addRange(coordinateRange)
     }
-    settleReaderSelection(coordinateText || selectedTextInside(readerRef.current))
+    const selection = window.getSelection()
+    const activeRange = coordinateRange ?? (selection?.rangeCount ? selection.getRangeAt(0) : null)
+    settleReaderSelection(coordinateText || selectedTextInside(readerRef.current), activeRange)
   }
 
   const beginKeyboardSelection = (): void => {
     readerSelectionRef.current = ''
     readerSelectionLockedRef.current = false
+    readerSelectionSnapshotRef.current = null
     readerSelectionGestureRef.current = true
   }
 
   const finishKeyboardSelection = (): void => {
-    settleReaderSelection(selectedTextInside(readerRef.current))
+    const selection = window.getSelection()
+    settleReaderSelection(
+      selectedTextInside(readerRef.current),
+      selection?.rangeCount ? selection.getRangeAt(0) : null
+    )
   }
 
   const cancelReaderSelection = (): void => {
-    settleReaderSelection(selectedTextInside(readerRef.current))
+    const selection = window.getSelection()
+    settleReaderSelection(
+      selectedTextInside(readerRef.current),
+      selection?.rangeCount ? selection.getRangeAt(0) : null
+    )
   }
 
   const captureSelection = async (): Promise<string> => {
@@ -759,6 +899,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     }
     readerSelectionRef.current = ''
     readerSelectionLockedRef.current = false
+    readerSelectionSnapshotRef.current = null
     flushDeferredPaperReading()
     setSelectedText(text.slice(0, 12000))
     if (!text) notify('先在正文里选中一段文字', 'neutral')
