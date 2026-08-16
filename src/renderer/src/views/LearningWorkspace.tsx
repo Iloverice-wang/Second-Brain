@@ -33,6 +33,7 @@ import type {
   ChatMessage,
   KnowledgeCard,
   KnowledgeCardDraft,
+  KnowledgeCardSummary,
   PaperLayoutPage,
   PaperReadingData,
   PaperReadingBlock,
@@ -40,7 +41,9 @@ import type {
   SourceDetail,
   SourceKnowledgeDrafts
 } from '../../../shared/types'
+import { formatKnowledgeBody, mergeKnowledgeBodies, parseKnowledgeBody } from '../../../shared/knowledge-body'
 import { errorMessage, formatDate, highlightKnowledgeTerms, platformLabel } from '../utils'
+import { KnowledgeBodyView } from '../components/KnowledgeBodyView'
 
 interface Props {
   sourceId: string
@@ -429,6 +432,119 @@ const paperReadingRevision = (reading: PaperReadingData | null): string => readi
     ])
   : 'null'
 
+const canonicalDraftRelationTitles = (
+  titles: string[],
+  cards: KnowledgeCardSummary[],
+  excludedCardId?: string | null
+): string[] => {
+  const requested = new Set(titles.map((title) => title.trim().toLocaleLowerCase()))
+  return cards
+    .filter((card) => card.id !== excludedCardId && requested.has(card.title.trim().toLocaleLowerCase()))
+    .map((card) => card.title)
+}
+
+const draftReady = (draft: KnowledgeCardDraft): boolean =>
+  Boolean(draft.title.trim() && parseKnowledgeBody(draft.body).gist.trim())
+
+const sanitizeDraft = (draft: KnowledgeCardDraft, cards: KnowledgeCardSummary[]): KnowledgeCardDraft => ({
+  ...draft,
+  aliases: [],
+  relationTitles: canonicalDraftRelationTitles(draft.relationTitles, cards, draft.suggestedExistingCardId)
+})
+
+interface KnowledgeBodyEditorProps {
+  body: string
+  onChange: (body: string) => void
+  compact?: boolean
+}
+
+function KnowledgeBodyEditor({ body, onChange, compact = false }: KnowledgeBodyEditorProps) {
+  const sections = parseKnowledgeBody(body)
+  const update = (next: Partial<Pick<typeof sections, 'gist' | 'mechanism' | 'boundary'>>): void => {
+    onChange(formatKnowledgeBody({ ...sections, ...next }))
+  }
+  return (
+    <div className={`memory-body-editor${compact ? ' compact' : ''}`}>
+      <div className="memory-editor-intro">
+        <strong>记忆正文</strong>
+        <span>先唤醒，再理解，最后记住边界</span>
+      </div>
+      <label className="memory-editor-section">
+        <span className="memory-time">10 秒</span>
+        <span className="memory-editor-copy"><strong>一句话抓住</strong><small>以后扫一眼就能想起它是什么</small></span>
+        <textarea
+          rows={compact ? 2 : 3}
+          value={sections.gist}
+          onChange={(event) => update({ gist: event.target.value })}
+          placeholder="用一句话说清这个知识点解决什么问题、核心是什么"
+        />
+      </label>
+      <label className="memory-editor-section">
+        <span className="memory-time">1 分钟</span>
+        <span className="memory-editor-copy"><strong>机制链</strong><small>每行一步，按因果或执行顺序排列</small></span>
+        <textarea
+          rows={compact ? 3 : 5}
+          value={sections.mechanism.join('\n')}
+          onChange={(event) => update({ mechanism: event.target.value.split('\n') })}
+          placeholder={'输入或触发条件\n关键处理过程\n最终结果'}
+        />
+      </label>
+      <label className="memory-editor-section">
+        <span className="memory-time">别用错</span>
+        <span className="memory-editor-copy"><strong>边界</strong><small>适用条件、反例或最容易混淆的地方</small></span>
+        <textarea
+          rows={compact ? 2 : 3}
+          value={sections.boundary}
+          onChange={(event) => update({ boundary: event.target.value })}
+          placeholder="它在什么条件下成立？它不等于什么？"
+        />
+      </label>
+    </div>
+  )
+}
+
+interface RelationPickerProps {
+  titles: string[]
+  cards: KnowledgeCardSummary[]
+  excludedCardId?: string | null
+  onChange: (titles: string[]) => void
+}
+
+function RelationPicker({ titles, cards, excludedCardId, onChange }: RelationPickerProps) {
+  const selected = canonicalDraftRelationTitles(titles, cards, excludedCardId)
+  const available = cards.filter((card) => card.id !== excludedCardId && !selected.includes(card.title))
+  return (
+    <div className="relation-picker">
+      <div className="relation-picker-heading">
+        <span><strong>关联知识</strong><small>只能连接你已经拥有的知识卡</small></span>
+        <span>{selected.length} 个</span>
+      </div>
+      {selected.length > 0 ? (
+        <div className="relation-selection">
+          {selected.map((title) => (
+            <button key={title} type="button" onClick={() => onChange(selected.filter((item) => item !== title))}>
+              {title}<X size={12} />
+            </button>
+          ))}
+        </div>
+      ) : (
+        <p className="relation-empty">暂无关联。AI 不会再凭空创建知识名称。</p>
+      )}
+      <select
+        aria-label="从知识库添加关联"
+        value=""
+        disabled={available.length === 0}
+        onChange={(event) => {
+          if (event.target.value) onChange([...selected, event.target.value])
+        }}
+      >
+        <option value="">{cards.length === 0 ? '知识库暂无其他卡片' : available.length === 0 ? '没有更多可关联卡片' : '从知识库添加…'}</option>
+        {available.map((card) => <option key={card.id} value={card.title}>{card.title}</option>)}
+      </select>
+    </div>
+  )
+}
+
 export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, onOpenSettings, notify }: Props) {
   const [source, setSource] = useState<SourceDetail | null>(null)
   const [viewMode, setViewMode] = useState<ReadingViewMode>('reader')
@@ -443,6 +559,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
   const [draftDecision, setDraftDecision] = useState<'create' | 'supplement'>('create')
   const [draftSaving, setDraftSaving] = useState(false)
   const [sessionCards, setSessionCards] = useState<KnowledgeCard[]>([])
+  const [libraryCards, setLibraryCards] = useState<KnowledgeCardSummary[]>([])
   const [completing, setCompleting] = useState(false)
   const [completionOpen, setCompletionOpen] = useState(false)
   const [completionIds, setCompletionIds] = useState<Set<string>>(new Set())
@@ -507,9 +624,13 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
   }, [])
 
   const loadSource = useCallback(async () => {
-    const detail = await window.zhiji.getSource(sourceId)
+    const [detail, cards] = await Promise.all([
+      window.zhiji.getSource(sourceId),
+      window.zhiji.listCards()
+    ])
     if (!detail) throw new Error('信息源不存在')
     setSource(detail)
+    setLibraryCards(cards)
     setViewMode(
       initialQuote && detail.html
         ? 'reader'
@@ -961,7 +1082,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
       if (next.suggestedExistingCardId) {
         const existing = await window.zhiji.getCard(next.suggestedExistingCardId)
         if (existing && !next.body.includes(existing.body)) {
-          next.body = `${existing.body}\n\n## 新补充\n\n${next.body}`
+          next.body = mergeKnowledgeBodies(existing.body, next.body)
         }
         setDraftDecision('supplement')
       } else {
@@ -980,9 +1101,10 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
       const card = await window.zhiji.saveCardDraft({
         decision: draftDecision,
         cardId: draftDecision === 'supplement' ? draft.suggestedExistingCardId ?? undefined : undefined,
-        draft
+        draft: sanitizeDraft(draft, libraryCards)
       })
       setSessionCards((current) => [card, ...current.filter((item) => item.id !== card.id)])
+      setLibraryCards(await window.zhiji.listCards())
       setDraft(null)
       const refreshed = await window.zhiji.getSource(sourceId)
       if (refreshed) setSource(refreshed)
@@ -1020,7 +1142,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
           if (entry.suggestedExistingCardId) {
             const existing = await window.zhiji.getCard(entry.suggestedExistingCardId)
             if (existing && !entry.body.includes(existing.body)) {
-              nextDraft = { ...entry, body: `${existing.body}\n\n## 本篇补充\n\n${entry.body}` }
+              nextDraft = { ...entry, body: mergeKnowledgeBodies(existing.body, entry.body) }
             }
           }
           return {
@@ -1058,7 +1180,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
         const card = await window.zhiji.saveCardDraft({
           decision: candidate.decision,
           cardId: candidate.decision === 'supplement' ? candidate.draft.suggestedExistingCardId ?? undefined : undefined,
-          draft: candidate.draft
+          draft: sanitizeDraft(candidate.draft, libraryCards)
         })
         savedCardIds.push(card.id)
       }
@@ -1335,7 +1457,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
               <button className="popover-close" onClick={() => setSelectedCard(null)}><X size={15} /></button>
               <p className="eyebrow">以前学过 {selectedCard.learningCount} 次</p>
               <h2>{selectedCard.title}</h2>
-              <p className="knowledge-popover-body">{selectedCard.body.slice(0, 420)}</p>
+              <KnowledgeBodyView body={selectedCard.body} compact />
               <div className="knowledge-popover-footer">
                 <span>{selectedCard.sourceCount} 个来源</span>
                 <button onClick={() => onOpenCard(selectedCard)}>打开完整知识卡 <ArrowRight size={14} /></button>
@@ -1425,7 +1547,17 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
                           </div>
                         )}
                         <label className="field"><span>知识点名称</span><input value={candidate.draft.title} onChange={(event) => setCompletionCandidates((current) => current.map((entry) => entry.id === candidate.id ? { ...entry, draft: { ...entry.draft, title: event.target.value } } : entry))} /></label>
-                        <label className="field"><span>知识正文</span><textarea value={candidate.draft.body} onChange={(event) => setCompletionCandidates((current) => current.map((entry) => entry.id === candidate.id ? { ...entry, draft: { ...entry.draft, body: event.target.value } } : entry))} /></label>
+                        <KnowledgeBodyEditor
+                          compact
+                          body={candidate.draft.body}
+                          onChange={(body) => setCompletionCandidates((current) => current.map((entry) => entry.id === candidate.id ? { ...entry, draft: { ...entry.draft, body } } : entry))}
+                        />
+                        <RelationPicker
+                          titles={candidate.draft.relationTitles}
+                          cards={libraryCards}
+                          excludedCardId={candidate.draft.suggestedExistingCardId}
+                          onChange={(relationTitles) => setCompletionCandidates((current) => current.map((entry) => entry.id === candidate.id ? { ...entry, draft: { ...entry.draft, relationTitles } } : entry))}
+                        />
                         {candidate.draft.anchor?.quote && <blockquote>{candidate.draft.anchor.quote}</blockquote>}
                       </div>
                     )}
@@ -1437,7 +1569,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
                 <button
                   className="button primary"
                   onClick={() => void completeLearning()}
-                  disabled={completing || organizing || selectedKnowledgeCount === 0 || completionCandidates.some((entry) => entry.selected && (!entry.draft.title.trim() || !entry.draft.body.trim()))}
+                  disabled={completing || organizing || selectedKnowledgeCount === 0 || completionCandidates.some((entry) => entry.selected && !draftReady(entry.draft))}
                 >
                 {completing ? <LoaderCircle className="spin" size={16} /> : <Check size={16} />}
                   确认写入 {selectedKnowledgeCount} 个知识点
@@ -1472,11 +1604,15 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
               <button className={draftDecision === 'supplement' ? 'is-active' : ''} disabled={!draft.suggestedExistingCardId} onClick={() => setDraftDecision('supplement')}>补充已有</button>
             </div>
             <label className="field"><span>知识点名称</span><input value={draft.title} onChange={(event) => setDraft({ ...draft, title: event.target.value })} /></label>
-            <label className="field"><span>别名</span><input value={draft.aliases.join('，')} onChange={(event) => setDraft({ ...draft, aliases: event.target.value.split(/[，,]/).map((item) => item.trim()).filter(Boolean) })} placeholder="英文全称、常见缩写" /></label>
-            <label className="field grow"><span>知识正文</span><textarea value={draft.body} onChange={(event) => setDraft({ ...draft, body: event.target.value })} /></label>
-            <label className="field"><span>关联知识</span><input value={draft.relationTitles.join('，')} onChange={(event) => setDraft({ ...draft, relationTitles: event.target.value.split(/[，,]/).map((item) => item.trim()).filter(Boolean) })} /></label>
+            <KnowledgeBodyEditor body={draft.body} onChange={(body) => setDraft({ ...draft, body })} />
+            <RelationPicker
+              titles={draft.relationTitles}
+              cards={libraryCards}
+              excludedCardId={draft.suggestedExistingCardId}
+              onChange={(relationTitles) => setDraft({ ...draft, relationTitles })}
+            />
             <div className="draft-source-note"><FileDown size={15} /><span>将保留本篇来源、原文位置和保存时间。</span></div>
-            <button className="button primary full" disabled={draftSaving || !draft.title.trim() || !draft.body.trim()} onClick={() => void saveDraft()}>
+            <button className="button primary full" disabled={draftSaving || !draftReady(draft)} onClick={() => void saveDraft()}>
               {draftSaving ? <LoaderCircle className="spin" size={16} /> : <Save size={16} />}
               确认写入第二大脑
             </button>

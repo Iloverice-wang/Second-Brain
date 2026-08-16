@@ -34,7 +34,7 @@ describe('ZhijiDatabase', () => {
     })
     const draft: KnowledgeCardDraft = {
       title: 'CUDA Graph',
-      aliases: ['CUDA 图'],
+      aliases: [],
       body: 'CUDA Graph 会记录并复用一组 GPU 操作，从而降低重复提交开销。',
       relationTitles: [],
       sourceId: firstSource.id,
@@ -60,7 +60,27 @@ describe('ZhijiDatabase', () => {
     expect(supplemented.sourceCount).toBe(2)
     expect(database.getCard(card.id)?.learningCount).toBe(2)
     expect(database.getCard(card.id)?.revisionCount).toBe(2)
-    expect(database.suggestExistingCard('CUDA 图', [])?.id).toBe(card.id)
+    expect(database.suggestExistingCard('CUDA Graph', [])?.id).toBe(card.id)
+  })
+
+  it('creates relations only to exact cards that already exist', () => {
+    const source = database.createSource({ kind: 'text', platform: 'local', title: 'MoE 笔记' })
+    const moe = database.saveCardDraft({
+      decision: 'create',
+      draft: {
+        title: 'MoE', aliases: [], body: '混合专家模型。', relationTitles: [], sourceId: source.id,
+        anchor: null, suggestedExistingCardId: null, suggestedExistingCardTitle: null, confidence: 1
+      }
+    })
+    const expertFlow = database.saveCardDraft({
+      decision: 'create',
+      draft: {
+        title: 'Expert Flow', aliases: [], body: '专家流调度。', relationTitles: ['MoE', 'Transformer'], sourceId: source.id,
+        anchor: null, suggestedExistingCardId: null, suggestedExistingCardTitle: null, confidence: 1
+      }
+    })
+
+    expect(database.getCard(expertFlow.id)?.relations.map((relation) => relation.cardId)).toEqual([moe.id])
   })
 
   it('indexes cards and sources for full text search', () => {

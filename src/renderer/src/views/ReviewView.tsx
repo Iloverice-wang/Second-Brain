@@ -12,6 +12,7 @@ import {
 } from 'lucide-react'
 import type { KnowledgeCard, ReviewItem, ReviewRating } from '../../../shared/types'
 import { errorMessage, formatDate } from '../utils'
+import { KnowledgeBodyView } from '../components/KnowledgeBodyView'
 
 interface Props {
   notify: (message: string, tone?: 'neutral' | 'success' | 'error') => void
@@ -107,7 +108,7 @@ export function ReviewView({ notify, onOpenCard }: Props) {
         ) : (
           <div className="review-answer">
             <div className="review-answer-heading"><Check size={16} /><span>知识卡原文</span></div>
-            <div className="knowledge-body preserve-lines">{current.card.body}</div>
+            <KnowledgeBodyView body={current.card.body} />
             <button className="text-button" onClick={() => onOpenCard(current.card)}>查看来源轨迹 <ArrowRight size={14} /></button>
           </div>
         )}

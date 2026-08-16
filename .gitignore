@@ -3,6 +3,7 @@ out/
 dist/
 release/
 *.app/
+*.app.backup-*/
 coverage/
 playwright-report/
 test-results/

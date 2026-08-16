@@ -7,14 +7,18 @@ import type {
   ChatEvent,
   ChatRequest,
   KnowledgeCardDraft,
+  KnowledgeCardSummary,
   SourceAnchor,
   SourceKnowledgeDrafts
 } from '../shared/types'
+import { formatKnowledgeBody, parseKnowledgeBody } from '../shared/knowledge-body'
 import { ZhijiDatabase } from './database'
 
 interface DraftPayload {
   title?: unknown
-  aliases?: unknown
+  gist?: unknown
+  mechanism?: unknown
+  boundary?: unknown
   body?: unknown
   relationTitles?: unknown
   confidence?: unknown
@@ -27,6 +31,43 @@ interface SourceDraftPayload {
 
 const clamp = (value: number, minimum: number, maximum: number): number =>
   Math.min(maximum, Math.max(minimum, value))
+
+const knowledgeBodyFromPayload = (payload: Record<string, unknown>, fallback: string): string => {
+  const gist = typeof payload.gist === 'string' ? payload.gist.trim() : ''
+  const mechanism = Array.isArray(payload.mechanism)
+    ? payload.mechanism
+        .filter((item): item is string => typeof item === 'string')
+        .map((item) => item.trim())
+        .filter(Boolean)
+        .slice(0, 4)
+    : []
+  const boundary = typeof payload.boundary === 'string' ? payload.boundary.trim() : ''
+  if (gist || mechanism.length || boundary) {
+    return formatKnowledgeBody({ gist: gist || fallback, mechanism, boundary })
+  }
+  const legacyBody = typeof payload.body === 'string' && payload.body.trim() ? payload.body.trim() : fallback
+  if (!legacyBody.trim()) return ''
+  const legacy = parseKnowledgeBody(legacyBody)
+  return formatKnowledgeBody(legacy)
+}
+
+const canonicalRelationTitles = (
+  value: unknown,
+  existingCards: KnowledgeCardSummary[],
+  excludedCardId?: string | null
+): string[] => {
+  if (!Array.isArray(value)) return []
+  const byTitle = new Map(
+    existingCards
+      .filter((card) => card.id !== excludedCardId)
+      .map((card) => [card.title.trim().toLocaleLowerCase(), card.title] as const)
+  )
+  return [...new Set(value.flatMap((item) => {
+    if (typeof item !== 'string') return []
+    const canonical = byTitle.get(item.trim().toLocaleLowerCase())
+    return canonical ? [canonical] : []
+  }))].slice(0, 8)
+}
 
 const academicCitationPattern = /\[(?:\d+[a-z]?(?:\s*[,;–—-]\s*\d+[a-z]?)+|\d+[a-z]?)\]|\((?:[^()]|\([^()]*\)){0,90}\b(?:19|20)\d{2}[a-z]?(?:[^()]|\([^()]*\)){0,40}\)|https?:\/\/\S+|doi:\s*\S+/giu
 
@@ -336,6 +377,8 @@ ${memoryContext}`
 
     if (!this.keyStore.has()) return this.fallbackDraft(input.sourceId, selectedText, anchor)
 
+    const existingCards = this.database.listCards(200)
+
     const completion = await this.client().chat.completions.create({
       model: this.getSettings().model,
       response_format: { type: 'json_object' },
@@ -345,36 +388,33 @@ ${memoryContext}`
           content: `把用户选择的讲解整理为一张中文知识卡草稿。只输出 JSON：
 {
   "title": "唯一、具体的知识点名称",
-  "aliases": ["英文全称或常见别名"],
-  "body": "Markdown 正文，包含定义、机制、为什么重要和必要边界；不要写用户个人理解",
-  "relationTitles": ["正文中直接相关的其他知识点名称"],
+  "gist": "不超过 60 个汉字，一句话唤醒这个概念",
+  "mechanism": ["触发或输入", "关键作用过程", "得到的结果"],
+  "boundary": "适用条件、容易误解的点，或它不是什么",
+  "relationTitles": ["只能逐字选择已有知识卡的标题"],
   "confidence": 0到1之间的数字
 }
-不要虚构来源或知识。正文保持凝练，可独立阅读。`
+不要虚构来源或知识。mechanism 保留 2–4 个有先后或因果关系的步骤。relationTitles 只能从用户消息给出的已有知识卡标题中选择；没有直接关联就返回空数组，绝不能创造知识库里不存在的名称。`
         },
         {
           role: 'user',
-          content: `来源：${source.title}\n用户问题：${input.question ?? '未记录'}\n选择内容：\n${selectedText}`
+          content: `来源：${source.title}
+用户问题：${input.question ?? '未记录'}
+已有知识卡（关系只能从 title 中选择）：
+${JSON.stringify(existingCards.map((card) => ({ title: card.title, summary: card.summary })))}
+选择内容：
+${selectedText}`
         }
       ]
     })
     const payload = this.parseDraft(completion.choices[0]?.message?.content ?? '{}')
     const title = typeof payload.title === 'string' && payload.title.trim() ? payload.title.trim() : '未命名知识点'
-    const aliases = Array.isArray(payload.aliases)
-      ? payload.aliases.filter((alias): alias is string => typeof alias === 'string').map((alias) => alias.trim()).filter(Boolean)
-      : []
-    const existing = this.database.suggestExistingCard(title, aliases)
+    const existing = this.database.suggestExistingCard(title, [])
     return {
       title,
-      aliases: [...new Set(aliases)].slice(0, 8),
-      body: typeof payload.body === 'string' && payload.body.trim() ? payload.body.trim() : selectedText,
-      relationTitles: Array.isArray(payload.relationTitles)
-        ? payload.relationTitles
-            .filter((relation): relation is string => typeof relation === 'string')
-            .map((relation) => relation.trim())
-            .filter(Boolean)
-            .slice(0, 12)
-        : [],
+      aliases: [],
+      body: knowledgeBodyFromPayload(payload as Record<string, unknown>, selectedText),
+      relationTitles: canonicalRelationTitles(payload.relationTitles, existingCards, existing?.id),
       sourceId: input.sourceId,
       anchor,
       suggestedExistingCardId: existing?.id ?? null,
@@ -445,12 +485,7 @@ ${memoryContext}`
       error: null,
       updatedAt: new Date().toISOString()
     })
-    const existingCards = this.database.listCards(120).map((card) => ({
-      id: card.id,
-      title: card.title,
-      aliases: card.aliases,
-      summary: card.summary
-    }))
+    const existingCards = this.database.listCards(120)
     const sourceContent = source.content.slice(0, 60_000)
     const previousDrafts = previous.drafts.map((draft) => ({
       ...draft,
@@ -470,9 +505,10 @@ ${memoryContext}`
   "cards": [
     {
       "title": "唯一、具体、可长期复用的原子知识点名称",
-      "aliases": ["英文全称或常见别名"],
-      "body": "Markdown 正文：先用一句话说清概念，再说明核心机制、价值与必要边界",
-      "relationTitles": ["与它直接相关的其他知识点名称"],
+      "gist": "不超过 60 个汉字，一句话唤醒这个概念",
+      "mechanism": ["触发或输入", "关键作用过程", "得到的结果"],
+      "boundary": "适用条件、容易误解的点，或它不是什么",
+      "relationTitles": ["只能逐字选择已有知识卡的标题"],
       "sourceQuote": "能在原文中逐字找到、最能支撑这张卡的短摘录",
       "confidence": 0到1之间的数字
     }
@@ -487,7 +523,9 @@ ${memoryContext}`
 5. sourceQuote 必须来自原文，控制在 15 到 180 字；不要改写。
 6. 如果候选与已有卡相同，title 优先沿用已有卡名称；系统会在下一步建议合并。
 7. 对纯图片或视频来源，只依据已保存的文案、字幕和 OCR 文本整理。
-8. suggestedTitle 用于知识库检索：原题若已准确、具体就原样保留；只有域名、平台后缀、夸张口语或无法说明主题时才改写。不要在末尾添加“小红书”“微信公众号”“抖音”。`
+8. gist 用来在 10 秒内唤醒记忆；mechanism 用 2–4 个有先后或因果关系的步骤解释机制；boundary 明确适用条件或常见误解。
+9. relationTitles 只能从“已有知识卡”的 title 中逐字选择；没有直接关联就返回空数组，绝不能创造不存在的卡。
+10. suggestedTitle 用于知识库检索：原题若已准确、具体就原样保留；只有域名、平台后缀、夸张口语或无法说明主题时才改写。不要在末尾添加“小红书”“微信公众号”“抖音”。`
         },
         {
           role: 'user',
@@ -515,22 +553,17 @@ ${sourceContent}`
       if (!value || typeof value !== 'object' || Array.isArray(value)) return []
       const card = value as Record<string, unknown>
       const title = typeof card.title === 'string' ? card.title.trim().slice(0, 100) : ''
-      const body = typeof card.body === 'string' ? card.body.trim().slice(0, 12_000) : ''
+      const body = knowledgeBodyFromPayload(card, '')
       if (!title || !body || seenTitles.has(title.toLocaleLowerCase())) return []
       seenTitles.add(title.toLocaleLowerCase())
-      const aliases = Array.isArray(card.aliases)
-        ? card.aliases.filter((alias): alias is string => typeof alias === 'string').map((alias) => alias.trim()).filter(Boolean)
-        : []
       const quoteInput = typeof card.sourceQuote === 'string' ? card.sourceQuote.trim() : ''
       const anchor = this.anchorForText(source.id, quoteInput || title)
-      const existing = this.database.suggestExistingCard(title, aliases)
+      const existing = this.database.suggestExistingCard(title, [])
       return [{
         title,
-        aliases: [...new Set(aliases)].slice(0, 8),
+        aliases: [],
         body,
-        relationTitles: Array.isArray(card.relationTitles)
-          ? card.relationTitles.filter((relation): relation is string => typeof relation === 'string').map((relation) => relation.trim()).filter(Boolean).slice(0, 12)
-          : [],
+        relationTitles: canonicalRelationTitles(card.relationTitles, existingCards, existing?.id),
         sourceId: source.id,
         anchor,
         suggestedExistingCardId: existing?.id ?? null,
@@ -623,7 +656,7 @@ ${sourceContent}`
     return {
       title,
       aliases: [],
-      body: selectedText,
+      body: formatKnowledgeBody(parseKnowledgeBody(selectedText)),
       relationTitles: [],
       sourceId,
       anchor,

@@ -209,8 +209,8 @@ test('offers whole-source knowledge candidates before completing a read', async 
     response.end(JSON.stringify({
       id: 'knowledge-drafts', object: 'chat.completion', created: 0, model: 'test-model',
       choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify({ suggestedTitle: '投机解码中的并行草稿生成', cards: [
-        { title: '并行草稿生成', aliases: ['Parallel Drafting'], body: '在一次前向中预测多个候选 Token。', relationTitles: ['投机解码'], sourceQuote: '并行草稿生成会在一次前向中预测多个候选 Token。', confidence: 0.95 },
-        { title: 'P-EAGLE', aliases: [], body: '一种并行草稿生成方法。', relationTitles: ['并行草稿生成'], sourceQuote: 'P-EAGLE、DFlash 和 DSpark', confidence: 0.84 }
+        { title: '并行草稿生成', gist: '在一次前向中预测多个候选 Token。', mechanism: ['草稿模型读取当前上下文', '一次前向产生多个候选', '目标模型并行验证候选'], boundary: '候选仍需目标模型验证，不能直接当作最终输出。', relationTitles: ['投机解码'], sourceQuote: '并行草稿生成会在一次前向中预测多个候选 Token。', confidence: 0.95 },
+        { title: 'P-EAGLE', gist: '一种并行草稿生成方法。', mechanism: ['构建并行草稿', '交由目标模型验证'], boundary: '它只是草稿生成方案。', relationTitles: ['并行草稿生成'], sourceQuote: 'P-EAGLE、DFlash 和 DSpark', confidence: 0.84 }
       ] }) } }]
     }))
   })
@@ -240,12 +240,24 @@ test('offers whole-source knowledge candidates before completing a read', async 
     await expect(page.getByText('并行草稿生成', { exact: true })).toBeVisible({ timeout: 15_000 })
     await expect(page.getByText('P-EAGLE', { exact: true })).toBeVisible()
     await expect(page.getByRole('button', { name: '确认写入 2 个知识点' })).toBeEnabled()
+    const firstCandidate = page.locator('.knowledge-candidate').first()
+    await firstCandidate.locator('.candidate-main').click()
+    await expect(firstCandidate.getByText('一句话抓住', { exact: true })).toBeVisible()
+    await expect(firstCandidate.getByText('机制链', { exact: true })).toBeVisible()
+    await expect(firstCandidate.getByText('暂无关联。AI 不会再凭空创建知识名称。', { exact: true })).toBeVisible()
     await page.screenshot({ path: join(process.cwd(), 'test-results', 'knowledge-candidates.png'), fullPage: true })
     await page.getByRole('button', { name: '确认写入 2 个知识点' }).click()
     await expect(page.getByText('本次学习完成，记录了 2 个知识点')).toBeVisible()
     const result = await page.evaluate(async () => ({ cards: await window.zhiji.listCards(), dashboard: await window.zhiji.dashboard() }))
     expect(result.cards).toHaveLength(2)
     expect(result.dashboard.stats.learningCount).toBe(2)
+    await page.getByRole('button', { name: '知识库', exact: true }).click()
+    await page.getByRole('button', { name: /知识卡 2/ }).click()
+    await page.locator('.library-card-row').first().click()
+    await expect(page.locator('.card-detail').getByText('10 秒抓住', { exact: true })).toBeVisible()
+    await expect(page.locator('.card-detail').getByText('机制链', { exact: true })).toBeVisible()
+    await expect(page.locator('.card-detail .detail-section').filter({ hasText: '相关知识' })).toHaveCount(0)
+    await page.screenshot({ path: join(process.cwd(), 'test-results', 'knowledge-card-detail.png'), fullPage: true })
   } finally {
     await electronApp.close()
     await new Promise<void>((resolve) => mockServer.close(() => resolve()))

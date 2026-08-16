@@ -22,6 +22,7 @@ import type {
   SourceKnowledgeDrafts,
   SourcePlatform
 } from '../shared/types'
+import { parseKnowledgeBody } from '../shared/knowledge-body'
 
 type SqlValue = string | number | bigint | null | Uint8Array
 type Row = Record<string, SqlValue>
@@ -346,11 +347,12 @@ export class ZhijiDatabase {
 
   private cardSummaryFromRow(row: Row): KnowledgeCardSummary {
     const body = stringValue(row.body)
+    const gist = parseKnowledgeBody(body).gist
     return {
       id: stringValue(row.id),
       title: stringValue(row.title),
       aliases: parseJsonArray(row.aliases_json),
-      summary: body.replace(/[#*_`>\[\]]/g, '').replace(/\s+/g, ' ').slice(0, 180),
+      summary: (gist || body).replace(/[#*_`>\[\]]/g, '').replace(/\s+/g, ' ').slice(0, 180),
       learningCount: numberValue(row.learning_count),
       sourceCount: numberValue(row.source_count),
       nextReviewAt: nullableString(row.next_review_at),
@@ -996,18 +998,22 @@ export class ZhijiDatabase {
   }): KnowledgeCard {
     const timestamp = now()
     let cardId = input.cardId
+    let aliasesForIndex: string[] = []
+    const relatedCardsByTitle = new Map(
+      this.listCards(1000).map((card) => [card.title.trim().toLocaleLowerCase(), card] as const)
+    )
     this.transaction(() => {
       if (input.decision === 'supplement') {
         if (!cardId) throw new Error('补充知识卡时缺少卡片 ID')
         const existing = this.getCard(cardId)
         if (!existing) throw new Error('要补充的知识卡不存在')
+        aliasesForIndex = existing.aliases
         this.db
           .prepare(
-            'UPDATE knowledge_cards SET title = ?, aliases_json = ?, body = ?, updated_at = ? WHERE id = ?'
+            'UPDATE knowledge_cards SET title = ?, body = ?, updated_at = ? WHERE id = ?'
           )
           .run(
             input.draft.title,
-            JSON.stringify(input.draft.aliases),
             input.draft.body,
             timestamp,
             cardId
@@ -1023,7 +1029,7 @@ export class ZhijiDatabase {
           .run(
             cardId,
             input.draft.title,
-            JSON.stringify(input.draft.aliases),
+            '[]',
             input.draft.body,
             timestamp,
             timestamp
@@ -1039,7 +1045,7 @@ export class ZhijiDatabase {
         .run(
           cardId as string,
           input.draft.title,
-          input.draft.aliases.join(' '),
+          aliasesForIndex.join(' '),
           input.draft.body
         )
 
@@ -1080,7 +1086,7 @@ export class ZhijiDatabase {
       }
 
       for (const relationTitle of input.draft.relationTitles) {
-        const related = this.suggestExistingCard(relationTitle, [])
+        const related = relatedCardsByTitle.get(relationTitle.trim().toLocaleLowerCase())
         if (!related || related.id === cardId) continue
         this.db
           .prepare(

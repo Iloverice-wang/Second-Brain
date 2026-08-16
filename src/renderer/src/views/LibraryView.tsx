@@ -9,6 +9,7 @@ import {
 } from 'lucide-react'
 import type { KnowledgeCard, KnowledgeCardSummary, Source } from '../../../shared/types'
 import { errorMessage, formatDate, platformLabel } from '../utils'
+import { KnowledgeBodyView } from '../components/KnowledgeBodyView'
 
 interface Props {
   initialMode: 'sources' | 'cards'
@@ -76,7 +77,6 @@ export function LibraryView({
         : cards,
     [cards, normalized]
   )
-
   const switchMode = (next: 'sources' | 'cards'): void => {
     setMode(next)
     onModeChange(next)
@@ -172,14 +172,11 @@ export function LibraryView({
               <small>第 {cardDetail.revisionCount} 版</small>
             </div>
             <h2>{cardDetail.title}</h2>
-            {cardDetail.aliases.length > 0 && (
-              <div className="alias-line">{cardDetail.aliases.map((alias) => <span key={alias}>{alias}</span>)}</div>
-            )}
             <div className="card-detail-stats">
               <span><strong>{cardDetail.learningCount}</strong> 学习次数</span>
               <span><strong>{cardDetail.sourceCount}</strong> 知识来源</span>
             </div>
-            <div className="knowledge-body preserve-lines">{cardDetail.body}</div>
+            <KnowledgeBodyView body={cardDetail.body} />
 
             {cardDetail.relations.length > 0 && (
               <section className="detail-section">

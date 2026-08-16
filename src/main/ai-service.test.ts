@@ -61,11 +61,11 @@ describe('AiService OpenAI-compatible integration', () => {
           })
         } else if (serialized.includes('候选知识卡')) {
           content = JSON.stringify({ suggestedTitle: 'CUDA Graph：降低推理调度开销', cards: [
-            { title: 'CUDA Graph', aliases: ['CUDA 图'], body: '记录并复用 GPU 操作图，降低重复提交开销。', relationTitles: ['Kernel Launch'], sourceQuote: 'CUDA Graph 会记录一组 GPU 操作。', confidence: 0.94 },
-            { title: 'Kernel Launch 开销', aliases: [], body: '逐个发射 Kernel 会带来固定调度开销。', relationTitles: ['CUDA Graph'], sourceQuote: '降低重复提交开销', confidence: 0.88 }
+            { title: 'CUDA Graph', gist: '记录并复用 GPU 操作图，降低重复提交开销。', mechanism: ['记录一组 GPU 操作', '整体重放已记录的操作'], boundary: '只降低提交与调度开销，不减少 Kernel 本身的计算量。', relationTitles: ['Kernel Launch'], sourceQuote: 'CUDA Graph 会记录一组 GPU 操作。', confidence: 0.94 },
+            { title: 'Kernel Launch 开销', gist: '逐个发射 Kernel 会带来固定调度开销。', mechanism: ['CPU 提交 Kernel', '运行时完成调度'], boundary: '计算量很大的单个 Kernel 中，固定开销占比可能较低。', relationTitles: ['CUDA Graph'], sourceQuote: '降低重复提交开销', confidence: 0.88 }
           ] })
         } else {
-          content = JSON.stringify({ title: 'CUDA Graph', aliases: ['CUDA 图'], body: '记录并复用 GPU 操作图，降低重复提交开销。', relationTitles: ['Kernel Launch'], confidence: 0.96 })
+          content = JSON.stringify({ title: 'CUDA Graph', gist: '记录并复用 GPU 操作图，降低重复提交开销。', mechanism: ['记录操作', '整体重放'], boundary: '不减少 Kernel 自身计算量。', relationTitles: ['Kernel Launch'], confidence: 0.96 })
         }
         response.writeHead(200, { 'content-type': 'application/json' })
         response.end(JSON.stringify({
@@ -121,7 +121,9 @@ describe('AiService OpenAI-compatible integration', () => {
       selectedText: 'CUDA Graph 会记录一组 GPU 操作。',
       question: '它解决什么问题？'
     })
-    expect(draft).toMatchObject({ title: 'CUDA Graph', aliases: ['CUDA 图'], confidence: 0.96 })
+    expect(draft).toMatchObject({ title: 'CUDA Graph', aliases: [], relationTitles: [], confidence: 0.96 })
+    expect(draft.body).toContain('10 秒抓住')
+    expect(draft.body).toContain('别用错')
     expect(draft.anchor?.quote).toContain('CUDA Graph')
     expect(JSON.stringify(requests)).toContain('推理调度文章')
 
