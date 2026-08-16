@@ -323,13 +323,16 @@ test('searches, downloads, and reads an open paper as English and layout-preserv
     await page.getByRole('button', { name: '下载并阅读' }).click()
     await expect(page.getByRole('button', { name: '英文', exact: true })).toHaveClass(/is-active/, { timeout: 15_000 })
     await expect(page.getByRole('button', { name: '中英对照' })).toHaveCount(0)
-    await expect.poll(async () => page.evaluate(() => window.zhiji.browserState())).toMatchObject({
-      visible: true,
-      url: expect.stringContaining('paper.pdf')
-    })
-
     const source = (await page.evaluate(() => window.zhiji.listSources()))[0]
     expect(source.title).toContain('DEL: Context-Aware')
+    await expect.poll(async () => page.evaluate(
+      (sourceId) => window.zhiji.getPaperReading(sourceId).then((value) => value?.pages.length),
+      source.id
+    ), { timeout: 20_000 }).toBe(1)
+    await expect(page.locator('.translated-paper-page')).toHaveCount(1, { timeout: 15_000 })
+    await expect(page.locator('.original-paper-text-block')).toContainText('DEL dynamically selects the exit layer')
+    await expect.poll(async () => page.evaluate(() => window.zhiji.browserState())).toMatchObject({ visible: false })
+
     await expect.poll(async () => page.evaluate(
       (sourceId) => window.zhiji.getPaperReading(sourceId).then((value) => value?.translationStatus),
       source.id
@@ -341,15 +344,10 @@ test('searches, downloads, and reads an open paper as English and layout-preserv
     expect(reading?.translatedPdfReady).toBe(true)
 
     await page.getByRole('button', { name: '中文', exact: true }).click()
-    await expect.poll(async () => page.evaluate(() => window.zhiji.browserState())).toMatchObject({
-      visible: true,
-      url: expect.stringContaining('translated.pdf')
-    })
+    await expect(page.locator('.translated-paper-block')).toContainText('DEL 会为自投机解码动态选择退出层与推测长度。')
+    await expect.poll(async () => page.evaluate(() => window.zhiji.browserState())).toMatchObject({ visible: false })
     await page.getByRole('button', { name: '英文', exact: true }).click()
-    await expect.poll(async () => page.evaluate(() => window.zhiji.browserState())).toMatchObject({
-      visible: true,
-      url: expect.stringContaining('paper.pdf')
-    })
+    await expect(page.locator('.original-paper-text-block')).toContainText('DEL dynamically selects the exit layer')
     await page.screenshot({ path: join(process.cwd(), 'test-results', 'paper-pdf-modes.png'), fullPage: true })
   } finally {
     await electronApp.close()

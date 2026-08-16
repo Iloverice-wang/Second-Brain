@@ -1949,6 +1949,23 @@ kbd {
   cursor: text;
 }
 
+.original-paper-text-block {
+  position: absolute;
+  z-index: 2;
+  overflow: hidden;
+  color: transparent;
+  background: transparent;
+  font-family: 'Times New Roman', Times, serif;
+  white-space: normal;
+  cursor: text;
+  user-select: text;
+}
+
+.original-paper-text-block::selection {
+  color: transparent;
+  background: oklch(72% 0.08 158 / 0.34);
+}
+
 .paper-inline-citation {
   color: #245da8;
 }
