@@ -357,6 +357,30 @@ test('searches, downloads, and reads an open paper as a clean English PDF and st
     await expect.poll(async () => page.locator('.paper-visual-figure img').evaluate((image) => (image as HTMLImageElement).naturalWidth)).toBeGreaterThan(0)
     await expect(page.locator('.translated-paper-page')).toHaveCount(0)
     await expect.poll(async () => page.evaluate(() => window.zhiji.browserState())).toMatchObject({ visible: false })
+
+    const translatedParagraph = page.locator('.paper-translated-paragraph').first()
+    await translatedParagraph.evaluate((element) => {
+      const text = element.querySelector('p')?.firstChild
+      if (!(text instanceof Text)) throw new Error('Translated paragraph text node was not found')
+      const value = text.nodeValue ?? ''
+      const start = value.indexOf('自投机解码')
+      const exactRange = document.createRange()
+      exactRange.setStart(text, start)
+      exactRange.setEnd(text, start + '自投机解码'.length)
+      const selection = window.getSelection()
+      selection?.removeAllRanges()
+      selection?.addRange(exactRange)
+      element.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, composed: true, button: 0 }))
+
+      const range = document.createRange()
+      range.setStart(text, 0)
+      range.setEnd(text, start + '自投机解码'.length)
+      selection?.removeAllRanges()
+      selection?.addRange(range)
+    })
+    await page.getByRole('button', { name: '引用选中' }).click()
+    await expect(page.locator('.selection-context span')).toHaveText('自投机解码')
+
     await page.getByRole('button', { name: '英文', exact: true }).click()
     await expect(page.locator('.original-paper-text-block')).toContainText('DEL dynamically selects the exit layer')
     await page.screenshot({ path: join(process.cwd(), 'test-results', 'paper-pdf-modes.png'), fullPage: true })

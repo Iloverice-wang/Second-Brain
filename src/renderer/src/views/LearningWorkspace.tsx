@@ -292,6 +292,25 @@ const findTextRange = (root: HTMLElement, quote: string): Range | null => {
   return range
 }
 
+const selectedTextInside = (root: HTMLElement | null): string => {
+  const selection = window.getSelection()
+  if (!root || !selection || selection.isCollapsed || selection.rangeCount === 0) return ''
+  if (!selection.anchorNode || !selection.focusNode) return ''
+  if (!root.contains(selection.anchorNode) || !root.contains(selection.focusNode)) return ''
+  return selection.toString().trim()
+}
+
+const paperReadingRevision = (reading: PaperReadingData | null): string => reading
+  ? JSON.stringify([
+      reading.sourceId,
+      reading.translationStatus,
+      reading.translationError,
+      reading.completedBlocks,
+      reading.totalBlocks,
+      reading.blocks.map((block) => [block.index, block.status, block.chinese, block.error])
+    ])
+  : 'null'
+
 export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, onOpenSettings, notify }: Props) {
   const [source, setSource] = useState<SourceDetail | null>(null)
   const [viewMode, setViewMode] = useState<ReadingViewMode>('reader')
@@ -317,6 +336,10 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
   const [paperReading, setPaperReading] = useState<PaperReadingData | null>(null)
   const browserHostRef = useRef<HTMLDivElement>(null)
   const readerRef = useRef<HTMLDivElement>(null)
+  const readerSelectionRef = useRef('')
+  const readerSelectionGestureRef = useRef(false)
+  const deferredPaperReadingRef = useRef<PaperReadingData | null | undefined>(undefined)
+  const paperReadingRevisionRef = useRef('')
   const chatEndRef = useRef<HTMLDivElement>(null)
   const pendingInteractionRef = useRef<{ question: string; selectedText: string | null } | null>(null)
   const streamingAnswerRef = useRef('')
@@ -344,6 +367,10 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     setOrganizeError(null)
     setSourceAnalysis(null)
     setPaperReading(null)
+    readerSelectionRef.current = ''
+    readerSelectionGestureRef.current = false
+    deferredPaperReadingRef.current = undefined
+    paperReadingRevisionRef.current = ''
     analysisRequestedRef.current = null
   }, [initialQuote, sourceId])
 
@@ -359,7 +386,15 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     let disposed = false
     const loadPaper = async (): Promise<void> => {
       const reading = await window.zhiji.getPaperReading(source.id)
-      if (!disposed) setPaperReading(reading)
+      if (disposed) return
+      if (readerSelectionGestureRef.current) {
+        deferredPaperReadingRef.current = reading
+        return
+      }
+      const revision = paperReadingRevision(reading)
+      if (revision === paperReadingRevisionRef.current) return
+      paperReadingRevisionRef.current = revision
+      setPaperReading(reading)
     }
     void loadPaper().catch((error) => notify(errorMessage(error), 'error'))
     const timer = window.setInterval(() => void loadPaper().catch(() => undefined), 1400)
@@ -594,10 +629,31 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     if (!source || source.platform !== 'paper') return
     try {
       const reading = await window.zhiji.retryPaperTranslation(source.id)
+      paperReadingRevisionRef.current = paperReadingRevision(reading)
       setPaperReading(reading)
       notify('已继续后台翻译，会从未完成的段落接着处理', 'success')
     } catch (error) {
       notify(errorMessage(error), 'error')
+    }
+  }
+
+  const beginReaderSelection = (): void => {
+    readerSelectionRef.current = ''
+    readerSelectionGestureRef.current = true
+  }
+
+  const finishReaderSelection = (): void => {
+    const text = selectedTextInside(readerRef.current)
+    if (text) readerSelectionRef.current = text.slice(0, 12000)
+    readerSelectionGestureRef.current = false
+    const deferred = deferredPaperReadingRef.current
+    if (deferred !== undefined) {
+      deferredPaperReadingRef.current = undefined
+      const revision = paperReadingRevision(deferred)
+      if (revision !== paperReadingRevisionRef.current) {
+        paperReadingRevisionRef.current = revision
+        setPaperReading(deferred)
+      }
     }
   }
 
@@ -606,9 +662,9 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     if (source?.platform !== 'paper' && viewMode === 'original') {
       text = await window.zhiji.browserSelection()
     } else {
-      const selection = window.getSelection()
-      if (selection && readerRef.current?.contains(selection.anchorNode)) text = selection.toString().trim()
+      text = readerSelectionRef.current || selectedTextInside(readerRef.current)
     }
+    readerSelectionRef.current = ''
     setSelectedText(text.slice(0, 12000))
     if (!text) notify('先在正文里选中一段文字', 'neutral')
     else notify('已把选中文字带给 AI', 'success')
@@ -890,7 +946,17 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
             </div>
           ) : source.platform === 'paper' ? (
             viewMode === 'original' ? (
-              <div ref={readerRef} className="translated-paper-scroll page-scroll">
+              <div
+                ref={readerRef}
+                className="translated-paper-scroll page-scroll"
+                onPointerDown={beginReaderSelection}
+                onPointerUp={finishReaderSelection}
+                onPointerCancel={finishReaderSelection}
+                onMouseDown={beginReaderSelection}
+                onMouseUp={finishReaderSelection}
+                onKeyDown={beginReaderSelection}
+                onKeyUp={finishReaderSelection}
+              >
                 {paperReading ? (
                   <div className="translated-paper-pages">
                     {paperReading.pages.map((page) => (
@@ -923,6 +989,13 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
               <div
                 ref={readerRef}
                 className="paper-structured-reader page-scroll"
+                onPointerDown={beginReaderSelection}
+                onPointerUp={finishReaderSelection}
+                onPointerCancel={finishReaderSelection}
+                onMouseDown={beginReaderSelection}
+                onMouseUp={finishReaderSelection}
+                onKeyDown={beginReaderSelection}
+                onKeyUp={finishReaderSelection}
                 onClick={(event) => {
                   const target = (event.target as HTMLElement).closest<HTMLElement>('[data-card-id]')
                   if (target?.dataset.cardId) void openRelatedCard(target.dataset.cardId)
@@ -998,6 +1071,13 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
             <div
               ref={readerRef}
               className="reader-content page-scroll"
+              onPointerDown={beginReaderSelection}
+              onPointerUp={finishReaderSelection}
+              onPointerCancel={finishReaderSelection}
+              onMouseDown={beginReaderSelection}
+              onMouseUp={finishReaderSelection}
+              onKeyDown={beginReaderSelection}
+              onKeyUp={finishReaderSelection}
               onClick={(event) => {
                 const target = (event.target as HTMLElement).closest<HTMLElement>('[data-card-id]')
                 if (target?.dataset.cardId) void openRelatedCard(target.dataset.cardId)
