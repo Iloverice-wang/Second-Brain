@@ -359,27 +359,51 @@ test('searches, downloads, and reads an open paper as a clean English PDF and st
     await expect.poll(async () => page.evaluate(() => window.zhiji.browserState())).toMatchObject({ visible: false })
 
     const translatedParagraph = page.locator('.paper-translated-paragraph').first()
+    await translatedParagraph.scrollIntoViewIfNeeded()
     await translatedParagraph.evaluate((element) => {
       const text = element.querySelector('p')?.firstChild
       if (!(text instanceof Text)) throw new Error('Translated paragraph text node was not found')
       const value = text.nodeValue ?? ''
-      const start = value.indexOf('自投机解码')
-      const exactRange = document.createRange()
-      exactRange.setStart(text, start)
-      exactRange.setEnd(text, start + '自投机解码'.length)
+      const quote = '自投机解码动态选择退出层'
+      const start = value.indexOf(quote)
+      const firstCharacter = document.createRange()
+      firstCharacter.setStart(text, start)
+      firstCharacter.setEnd(text, start + 1)
+      const lastCharacter = document.createRange()
+      lastCharacter.setStart(text, start + quote.length - 1)
+      lastCharacter.setEnd(text, start + quote.length)
+      const firstRect = firstCharacter.getBoundingClientRect()
+      const lastRect = lastCharacter.getBoundingClientRect()
+      element.dispatchEvent(new PointerEvent('pointerdown', {
+        bubbles: true,
+        composed: true,
+        pointerId: 1,
+        pointerType: 'mouse',
+        button: 0,
+        isPrimary: true,
+        clientX: firstRect.left + 1,
+        clientY: firstRect.top + firstRect.height / 2
+      }))
       const selection = window.getSelection()
+      const corruptedRange = document.createRange()
+      corruptedRange.setStart(text, 0)
+      corruptedRange.setEnd(text, start + quote.length)
       selection?.removeAllRanges()
-      selection?.addRange(exactRange)
+      selection?.addRange(corruptedRange)
+      element.dispatchEvent(new PointerEvent('pointerup', {
+        bubbles: true,
+        composed: true,
+        pointerId: 1,
+        pointerType: 'mouse',
+        button: 0,
+        isPrimary: true,
+        clientX: lastRect.right - 1,
+        clientY: lastRect.top + lastRect.height / 2
+      }))
       element.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, composed: true, button: 0 }))
-
-      const range = document.createRange()
-      range.setStart(text, 0)
-      range.setEnd(text, start + '自投机解码'.length)
-      selection?.removeAllRanges()
-      selection?.addRange(range)
     })
     await page.getByRole('button', { name: '引用选中' }).click()
-    await expect(page.locator('.selection-context span')).toHaveText('自投机解码')
+    await expect(page.locator('.selection-context span')).toHaveText('自投机解码动态选择退出层')
 
     await page.getByRole('button', { name: '英文', exact: true }).click()
     await expect(page.locator('.original-paper-text-block')).toContainText('DEL dynamically selects the exit layer')
