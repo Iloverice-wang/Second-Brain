@@ -525,6 +525,8 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
   const [streamingId, setStreamingId] = useState<string | null>(null)
   const [draft, setDraft] = useState<KnowledgeCardDraft | null>(null)
   const [draftDecision, setDraftDecision] = useState<'create' | 'supplement'>('create')
+  const [assistantSelection, setAssistantSelection] = useState<{ messageId: string; text: string } | null>(null)
+  const [draftPreparing, setDraftPreparing] = useState<{ messageId: string; mode: 'selection' | 'full' } | null>(null)
   const [draftSaving, setDraftSaving] = useState(false)
   const [sessionCards, setSessionCards] = useState<KnowledgeCard[]>([])
   const [libraryCards, setLibraryCards] = useState<KnowledgeCardSummary[]>([])
@@ -1069,16 +1071,20 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     pendingInteractionRef.current = null
   }
 
-  const prepareDraft = async (message: ChatMessage, element: HTMLElement): Promise<void> => {
+  const rememberAssistantSelection = (messageId: string, element: HTMLElement): void => {
+    const text = selectedTextInside(element).slice(0, 12000)
+    if (text) setAssistantSelection({ messageId, text })
+  }
+
+  const prepareDraft = async (message: ChatMessage, text: string, mode: 'selection' | 'full'): Promise<void> => {
     if (!source) return
-    const selection = window.getSelection()
-    const selectionInside = selection?.anchorNode ? element.contains(selection.anchorNode) : false
-    const text = selectionInside && selection?.toString().trim() ? selection.toString().trim() : message.content
-    if (!text) return
+    const selected = text.trim()
+    if (!selected || draftPreparing) return
+    setDraftPreparing({ messageId: message.id, mode })
     try {
       const next = await window.zhiji.createCardDraft({
         sourceId: source.id,
-        selectedText: text,
+        selectedText: selected,
         question: messages.slice().reverse().find((entry) => entry.role === 'user')?.content
       })
       if (next.suggestedExistingCardId) {
@@ -1090,9 +1096,12 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
       } else {
         setDraftDecision('create')
       }
+      setAssistantSelection(null)
       setDraft(next)
     } catch (error) {
       notify(errorMessage(error), 'error')
+    } finally {
+      setDraftPreparing(null)
     }
   }
 
@@ -1591,7 +1600,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
         {draft ? (
           <div className="draft-editor page-scroll">
             <div className="draft-editor-header">
-              <div><p className="eyebrow">写入前确认</p><h2>{draftDecision === 'supplement' ? '补充已有知识卡' : '新建知识卡'}</h2></div>
+              <div><p className="eyebrow">尚未写入</p><h2>整理知识卡</h2></div>
               <button className="icon-button" onClick={() => setDraft(null)}><X size={16} /></button>
             </div>
             {draft.suggestedExistingCardTitle && (
@@ -1635,14 +1644,43 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
                 <div key={message.id} className={`chat-message ${message.role}`}>
                   {message.role === 'assistant' ? (
                     <div className="assistant-message-body" data-message-id={message.id}>
-                      {message.content ? <ReactMarkdown remarkPlugins={[remarkGfm]}>{message.content}</ReactMarkdown> : <span className="typing-dots"><i /><i /><i /></span>}
-                      {message.content && message.id !== streamingId ? (
-                        <button
-                          className="save-explanation"
-                          onClick={(event) => void prepareDraft(message, event.currentTarget.parentElement as HTMLElement)}
+                      {message.content ? (
+                        <div
+                          className="assistant-explanation-content"
+                          onPointerUp={(event) => rememberAssistantSelection(message.id, event.currentTarget)}
                         >
-                          <Save size={14} /> 选择讲解或整段保存
-                        </button>
+                          <ReactMarkdown remarkPlugins={[remarkGfm]}>{message.content}</ReactMarkdown>
+                        </div>
+                      ) : <span className="typing-dots"><i /><i /><i /></span>}
+                      {message.content && message.id !== streamingId ? (
+                        <div className="save-explanation-area">
+                          {assistantSelection?.messageId === message.id ? (
+                            <div className="assistant-selection-preview">
+                              <Highlighter size={13} />
+                              <span>{assistantSelection.text.slice(0, 100)}{assistantSelection.text.length > 100 ? '…' : ''}</span>
+                              <button type="button" aria-label="清除选中内容" onClick={() => setAssistantSelection(null)}><X size={13} /></button>
+                            </div>
+                          ) : null}
+                          <div className="save-explanation-actions">
+                            <button
+                              className="save-explanation"
+                              title={assistantSelection?.messageId === message.id ? '把选中的讲解整理为知识卡' : '先在上方讲解中拖选文字'}
+                              disabled={assistantSelection?.messageId !== message.id || Boolean(draftPreparing)}
+                              onClick={() => void prepareDraft(message, assistantSelection?.messageId === message.id ? assistantSelection.text : '', 'selection')}
+                            >
+                              {draftPreparing?.messageId === message.id && draftPreparing.mode === 'selection' ? <LoaderCircle className="spin" size={14} /> : <Highlighter size={14} />}
+                              保存选中
+                            </button>
+                            <button
+                              className="save-explanation"
+                              disabled={Boolean(draftPreparing)}
+                              onClick={() => void prepareDraft(message, message.content, 'full')}
+                            >
+                              {draftPreparing?.messageId === message.id && draftPreparing.mode === 'full' ? <LoaderCircle className="spin" size={14} /> : <Save size={14} />}
+                              保存整段
+                            </button>
+                          </div>
+                        </div>
                       ) : null}
                     </div>
                   ) : (

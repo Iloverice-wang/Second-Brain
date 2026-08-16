@@ -288,10 +288,33 @@ test('offers whole-source knowledge candidates before completing a read', async 
   })
   database.close()
 
+  let cardDraftRequest = ''
   const mockServer = createServer(async (request, response) => {
     if (request.method !== 'POST') return void response.writeHead(404).end()
     const chunks: Buffer[] = []
     for await (const chunk of request) chunks.push(Buffer.from(chunk))
+    const requestBody = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+      stream?: boolean
+      messages?: Array<{ role?: string; content?: string }>
+    }
+    if (requestBody.stream) {
+      response.writeHead(200, { 'content-type': 'text/event-stream' })
+      response.write(`data: ${JSON.stringify({ id: 'reading-chat', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { content: '草稿模型提出多个候选，目标模型并行验证这些候选。整段末尾不应被保存。' }, finish_reason: null }] })}\n\n`)
+      response.end('data: [DONE]\n\n')
+      return
+    }
+    const systemContent = requestBody.messages?.find((message) => message.role === 'system')?.content ?? ''
+    if (systemContent.includes('中文知识卡草稿')) {
+      cardDraftRequest = requestBody.messages?.find((message) => message.role === 'user')?.content ?? ''
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(JSON.stringify({
+        id: 'selected-draft', object: 'chat.completion', created: 0, model: 'test-model',
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify({
+          title: '候选并行验证', body: '目标模型并行验证草稿模型提出的候选。', relationTitles: ['投机解码'], confidence: 0.93
+        }) } }]
+      }))
+      return
+    }
     response.writeHead(200, { 'content-type': 'application/json' })
     response.end(JSON.stringify({
       id: 'knowledge-drafts', object: 'chat.completion', created: 0, model: 'test-model',
@@ -322,6 +345,36 @@ test('offers whole-source knowledge candidates before completing a read', async 
     await page.locator('.library-source-row .row-main').first().click()
     await expect(page.getByRole('heading', { name: '投机解码中的并行草稿生成' })).toBeVisible({ timeout: 15_000 })
     await expect(page.getByRole('button', { name: '查看 2 个候选' })).toBeVisible({ timeout: 15_000 })
+
+    await page.getByPlaceholder('问一个具体问题…').fill('候选是怎样验证的？')
+    await page.getByPlaceholder('问一个具体问题…').press('Enter')
+    const explanation = page.locator('.assistant-explanation-content').last()
+    await expect(explanation).toContainText('目标模型并行验证这些候选', { timeout: 10_000 })
+    const saveSelected = page.getByRole('button', { name: '保存选中', exact: true })
+    await expect(saveSelected).toBeDisabled()
+    await explanation.evaluate((element) => {
+      const node = element.querySelector('p')?.firstChild
+      if (!(node instanceof Text)) throw new Error('Assistant explanation text was not found')
+      const value = node.nodeValue ?? ''
+      const start = value.indexOf('目标模型并行验证这些候选')
+      if (start < 0) throw new Error('Expected explanation phrase was not found')
+      const range = document.createRange()
+      range.setStart(node, start)
+      range.setEnd(node, start + '目标模型并行验证这些候选'.length)
+      const selection = window.getSelection()
+      selection?.removeAllRanges()
+      selection?.addRange(range)
+      element.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 7, pointerType: 'mouse', isPrimary: true }))
+    })
+    await expect(page.locator('.assistant-selection-preview')).toContainText('目标模型并行验证这些候选')
+    await expect(saveSelected).toBeEnabled()
+    await page.screenshot({ path: join(process.cwd(), 'test-results', 'assistant-selection-save.png'), fullPage: true })
+    await saveSelected.click()
+    await expect(page.getByRole('heading', { name: '整理知识卡' })).toBeVisible({ timeout: 10_000 })
+    expect(cardDraftRequest).toContain('目标模型并行验证这些候选')
+    expect(cardDraftRequest).not.toContain('整段末尾不应被保存')
+    await page.locator('.draft-editor-header .icon-button').click()
+
     await page.getByRole('button', { name: '查看 2 个候选' }).click()
     await expect(page.getByRole('heading', { name: '整理这次学到的知识' })).toBeVisible()
     await expect(page.getByText('并行草稿生成', { exact: true })).toBeVisible({ timeout: 15_000 })
