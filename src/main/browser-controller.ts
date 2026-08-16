@@ -60,9 +60,10 @@ export class BrowserController {
     return view
   }
 
-  async show(source: Source): Promise<BrowserState> {
-    const targetUrl = source.platform === 'paper' && source.originalPath
-      ? `zhiji-asset://source/${source.id}/${encodeURIComponent(basename(source.originalPath))}`
+  async show(source: Source, paperPath?: string | null): Promise<BrowserState> {
+    const localPaperPath = paperPath || source.originalPath
+    const targetUrl = source.platform === 'paper' && localPaperPath
+      ? `zhiji-asset://source/${source.id}/${encodeURIComponent(basename(localPaperPath))}`
       : source.url
     if (!targetUrl) throw new Error('这个信息源没有可打开的原始内容')
     const view = this.ensureView()

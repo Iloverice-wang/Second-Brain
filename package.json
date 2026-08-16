@@ -21,6 +21,7 @@
   },
   "dependencies": {
     "@mozilla/readability": "latest",
+    "@napi-rs/canvas": "^1.0.6",
     "archiver": "latest",
     "dompurify": "latest",
     "extract-zip": "latest",

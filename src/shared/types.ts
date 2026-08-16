@@ -245,8 +245,23 @@ export interface PaperReadingBlock {
   pageNumber: number
   english: string
   chinese: string | null
+  x: number
+  y: number
+  width: number
+  height: number
+  fontSize: number
+  lineHeight: number
+  backgroundColor: string
+  textColor: string
   status: 'idle' | 'translating' | 'ready' | 'failed'
   error: string | null
+}
+
+export interface PaperLayoutPage {
+  pageNumber: number
+  width: number
+  height: number
+  imageAsset: string
 }
 
 export interface PaperReadingData {
@@ -267,6 +282,8 @@ export interface PaperReadingData {
   translationError: string | null
   completedBlocks: number
   totalBlocks: number
+  translatedPdfReady: boolean
+  pages: PaperLayoutPage[]
   blocks: PaperReadingBlock[]
 }
 
@@ -347,7 +364,7 @@ export interface ZhijiApi {
   sendChat(input: ChatRequest): Promise<void>
   cancelChat(conversationId: string): Promise<void>
   onChatEvent(callback: (event: ChatEvent) => void): () => void
-  showBrowser(sourceId: string): Promise<BrowserState>
+  showBrowser(sourceId: string, paperLanguage?: 'english' | 'chinese'): Promise<BrowserState>
   hideBrowser(): Promise<void>
   browserBack(): Promise<BrowserState>
   browserForward(): Promise<BrowserState>

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft,
   ArrowRight,
@@ -34,6 +34,7 @@ import type {
   KnowledgeCard,
   KnowledgeCardDraft,
   PaperReadingData,
+  PaperReadingBlock,
   Source,
   SourceDetail,
   SourceKnowledgeDrafts
@@ -66,7 +67,75 @@ interface CompletionCandidate {
   expanded: boolean
 }
 
-type ReadingViewMode = 'original' | 'reader' | 'bilingual' | 'chinese'
+type ReadingViewMode = 'original' | 'reader' | 'chinese'
+
+const escapePaperText = (value: string): string => value
+  .replaceAll('&', '&amp;')
+  .replaceAll('<', '&lt;')
+  .replaceAll('>', '&gt;')
+  .replaceAll('"', '&quot;')
+
+const paperTranslationHtml = (value: string): string => {
+  const pattern = /(\[(?:\d+[a-z]?(?:\s*[,;–—-]\s*\d+[a-z]?)*|[^\]]*?\b(?:19|20)\d{2}[a-z]?)\]|\((?:[^()]|\([^()]*\)){0,90}\b(?:19|20)\d{2}[a-z]?(?:[^()]|\([^()]*\)){0,40}\)|https?:\/\/\S+|doi:\s*\S+)/giu
+  let cursor = 0
+  let html = ''
+  for (const match of value.matchAll(pattern)) {
+    const index = match.index ?? 0
+    html += escapePaperText(value.slice(cursor, index))
+    html += `<span class="paper-inline-citation">${escapePaperText(match[0])}</span>`
+    cursor = index + match[0].length
+  }
+  return html + escapePaperText(value.slice(cursor))
+}
+
+function TranslatedPaperBlockView({
+  block,
+  pageWidth,
+  pageHeight
+}: {
+  block: PaperReadingBlock
+  pageWidth: number
+  pageHeight: number
+}) {
+  const ref = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const element = ref.current
+    if (!element) return
+    const fit = (): void => {
+      const page = element.offsetParent as HTMLElement | null
+      if (!page) return
+      const scale = page.clientWidth / pageWidth
+      const initial = block.fontSize * scale
+      let size = initial
+      element.style.fontSize = `${size}px`
+      while ((element.scrollHeight > element.clientHeight + 1 || element.scrollWidth > element.clientWidth + 1) && size > initial * 0.68) {
+        size -= 0.18
+        element.style.fontSize = `${size}px`
+      }
+    }
+    fit()
+    const observer = new ResizeObserver(fit)
+    if (element.offsetParent) observer.observe(element.offsetParent)
+    return () => observer.disconnect()
+  }, [block, pageWidth])
+  const lineRatio = Math.max(1.05, Math.min(1.55, block.lineHeight / Math.max(1, block.fontSize)))
+  return (
+    <div
+      ref={ref}
+      className="translated-paper-block"
+      style={{
+        left: `${(block.x / pageWidth) * 100}%`,
+        top: `${(block.y / pageHeight) * 100}%`,
+        width: `${(block.width / pageWidth) * 100}%`,
+        height: `${(block.height / pageHeight) * 100}%`,
+        lineHeight: lineRatio,
+        color: block.textColor,
+        backgroundColor: block.backgroundColor
+      }}
+      dangerouslySetInnerHTML={{ __html: paperTranslationHtml(block.chinese ?? '') }}
+    />
+  )
+}
 
 const findTextRange = (root: HTMLElement, quote: string): Range | null => {
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
@@ -156,7 +225,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
       initialQuote && detail.html
         ? 'reader'
         : detail.platform === 'paper'
-          ? 'bilingual'
+          ? 'original'
           : detail.kind === 'web' && detail.url
             ? 'original'
             : 'reader'
@@ -219,12 +288,16 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
   }, [source?.id, source?.status, source?.content])
 
   useEffect(() => {
-    if (!source || viewMode !== 'original' || !source.url) {
+    const paperPdfMode = source?.platform === 'paper' && (
+      viewMode === 'original' || (viewMode === 'chinese' && Boolean(paperReading?.translatedPdfReady))
+    )
+    const webOriginalMode = source?.platform !== 'paper' && viewMode === 'original' && Boolean(source?.url)
+    if (!source || (!paperPdfMode && !webOriginalMode)) {
       void window.zhiji.hideBrowser()
       return
     }
     void window.zhiji
-      .showBrowser(source.id)
+      .showBrowser(source.id, source.platform === 'paper' && viewMode === 'chinese' ? 'chinese' : 'english')
       .then(async (state) => {
         setBrowserState(state)
         if (source.status !== 'pending' || autoArchiveRequestedRef.current === source.id) return
@@ -245,10 +318,13 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     return () => {
       void window.zhiji.hideBrowser()
     }
-  }, [source, viewMode, notify])
+  }, [source, viewMode, paperReading?.translatedPdfReady, notify])
 
   useEffect(() => {
-    if (viewMode !== 'original' || !browserHostRef.current) return
+    const paperPdfMode = source?.platform === 'paper' && (
+      viewMode === 'original' || (viewMode === 'chinese' && Boolean(paperReading?.translatedPdfReady))
+    )
+    if ((viewMode !== 'original' && !paperPdfMode) || !browserHostRef.current) return
     const element = browserHostRef.current
     const update = (): void => {
       const rect = element.getBoundingClientRect()
@@ -267,7 +343,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
       observer.disconnect()
       window.removeEventListener('resize', update)
     }
-  }, [viewMode, source])
+  }, [viewMode, source, paperReading?.translatedPdfReady])
 
   useEffect(() => {
     const unsubscribe = window.zhiji.onChatEvent((event: ChatEvent) => {
@@ -322,26 +398,16 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     )
   }, [source])
 
-  const paperBlocks = useMemo(() => {
-    if (!source || !paperReading) return []
-    const terms = source.relatedCards.map((card) => ({ id: card.id, title: card.title, aliases: card.aliases }))
-    const toHtml = (text: string): string => {
-      const escaped = text
-        .replaceAll('&', '&amp;')
-        .replaceAll('<', '&lt;')
-        .replaceAll('>', '&gt;')
-        .replaceAll('"', '&quot;')
-      return highlightKnowledgeTerms(
-        escaped.split(/\n+/).filter(Boolean).map((line) => `<p>${line}</p>`).join(''),
-        terms
-      )
+  const paperBlocksByPage = useMemo(() => {
+    const grouped = new Map<number, PaperReadingBlock[]>()
+    for (const block of paperReading?.blocks ?? []) {
+      if (block.status !== 'ready' || !block.chinese) continue
+      const entries = grouped.get(block.pageNumber) ?? []
+      entries.push(block)
+      grouped.set(block.pageNumber, entries)
     }
-    return paperReading.blocks.map((block) => ({
-      ...block,
-      englishHtml: toHtml(block.english),
-      chineseHtml: block.chinese ? toHtml(block.chinese) : ''
-    }))
-  }, [paperReading, source])
+    return grouped
+  }, [paperReading])
 
   useEffect(() => {
     if (!initialQuote || viewMode !== 'reader' || !readerRef.current || !readerHtml) return
@@ -398,7 +464,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
 
   const captureSelection = async (): Promise<string> => {
     let text = ''
-    if (viewMode === 'original') {
+    if (viewMode === 'original' || (source?.platform === 'paper' && viewMode === 'chinese' && paperReading?.translatedPdfReady)) {
       text = await window.zhiji.browserSelection()
     } else {
       const selection = window.getSelection()
@@ -546,8 +612,8 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
   const showCompletion = (): void => {
     setCompletionIds(new Set(sessionCards.map((card) => card.id)))
     setCompletionOpen(true)
-    if (viewMode === 'original' && source?.html) {
-      setViewMode(source.platform === 'paper' ? 'bilingual' : 'reader')
+    if (viewMode === 'original' && source?.html && source.platform !== 'paper') {
+      setViewMode('reader')
     }
     if (!organizeAttempted) void organizeSourceKnowledge()
   }
@@ -585,6 +651,9 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
   const paperProgress = paperReading?.totalBlocks
     ? Math.round((paperReading.completedBlocks / paperReading.totalBlocks) * 100)
     : 0
+  const browserModeVisible = viewMode === 'original' || (
+    source?.platform === 'paper' && viewMode === 'chinese' && Boolean(paperReading?.translatedPdfReady)
+  )
 
   if (!source) {
     return <div className="center-empty"><LoaderCircle className="spin" size={28} /><p>正在打开学习现场…</p></div>
@@ -635,16 +704,14 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
       <section className="source-stage">
         <header className="source-toolbar">
           <div className="browser-controls">
-            <button className="icon-button" disabled={!browserState.canGoBack || viewMode !== 'original'} onClick={() => void window.zhiji.browserBack().then(setBrowserState)}><ChevronLeft size={17} /></button>
-            <button className="icon-button" disabled={!browserState.canGoForward || viewMode !== 'original'} onClick={() => void window.zhiji.browserForward().then(setBrowserState)}><ChevronRight size={17} /></button>
-            <button className="icon-button" disabled={viewMode !== 'original'} onClick={() => void window.zhiji.browserReload().then(setBrowserState)}><RefreshCw className={browserState.loading ? 'spin' : ''} size={15} /></button>
+            <button className="icon-button" disabled={!browserState.canGoBack || !browserModeVisible} onClick={() => void window.zhiji.browserBack().then(setBrowserState)}><ChevronLeft size={17} /></button>
+            <button className="icon-button" disabled={!browserState.canGoForward || !browserModeVisible} onClick={() => void window.zhiji.browserForward().then(setBrowserState)}><ChevronRight size={17} /></button>
+            <button className="icon-button" disabled={!browserModeVisible} onClick={() => void window.zhiji.browserReload().then(setBrowserState)}><RefreshCw className={browserState.loading ? 'spin' : ''} size={15} /></button>
           </div>
           <div className="source-view-switch">
             {source.platform === 'paper' ? (
               <>
-                <button className={viewMode === 'original' ? 'is-active' : ''} onClick={() => setViewMode('original')}>原 PDF</button>
-                <button className={viewMode === 'reader' ? 'is-active' : ''} onClick={() => setViewMode('reader')}>英文</button>
-                <button className={viewMode === 'bilingual' ? 'is-active' : ''} onClick={() => setViewMode('bilingual')}>中英对照</button>
+                <button className={viewMode === 'original' ? 'is-active' : ''} onClick={() => setViewMode('original')}>英文</button>
                 <button className={viewMode === 'chinese' ? 'is-active' : ''} onClick={() => setViewMode('chinese')}>中文</button>
               </>
             ) : (
@@ -678,14 +745,67 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
         </header>
 
         <div className="source-content-shell">
-          {viewMode === 'original' ? (
+          {browserModeVisible ? (
             <div ref={browserHostRef} className="browser-host">
-              <div className="browser-underlay"><ExternalLink size={20} /><p>{source.platform === 'paper' ? '本地 PDF 正在独立安全容器中显示' : '原网页正在独立安全容器中显示'}</p></div>
+              <div className="browser-underlay"><ExternalLink size={20} /><p>{source.platform === 'paper' ? `${viewMode === 'chinese' ? '中文' : '英文'} PDF 正在独立安全容器中显示` : '原网页正在独立安全容器中显示'}</p></div>
+            </div>
+          ) : source.platform === 'paper' ? (
+            <div ref={readerRef} className="translated-paper-scroll page-scroll">
+              {paperReading ? (
+                <>
+                  <div className={`paper-translation-banner compact-layout ${paperReading.translationStatus}`}>
+                    <span className="paper-translation-symbol"><Languages size={17} /></span>
+                    <span>
+                      <strong>
+                        {paperReading.translationStatus === 'failed'
+                          ? '中文 PDF 生成中断'
+                          : paperReading.translationStatus === 'waiting-ai'
+                            ? '等待连接 AI'
+                            : '正在保持原版式生成中文 PDF'}
+                      </strong>
+                      <small>
+                        已完成 {paperReading.completedBlocks}/{paperReading.totalBlocks} 个正文段落 · {paperProgress}%
+                        {paperReading.translationError ? ` · ${paperReading.translationError}` : ' · 标题、章节名、图表、公式和引用保持原文'}
+                      </small>
+                    </span>
+                    {['failed', 'waiting-ai'].includes(paperReading.translationStatus) ? (
+                      <button className="button ghost compact" onClick={() => void retryPaperTranslation()}>
+                        <RotateCcw size={14} /> 继续生成
+                      </button>
+                    ) : null}
+                  </div>
+                  <div className="translated-paper-pages">
+                    {paperReading.pages.map((page) => (
+                      <section
+                        key={page.pageNumber}
+                        className="translated-paper-page"
+                        style={{ aspectRatio: `${page.width} / ${page.height}` }}
+                        aria-label={`论文第 ${page.pageNumber} 页`}
+                      >
+                        <img
+                          src={`zhiji-asset://source/${source.id}/${page.imageAsset.split('/').map(encodeURIComponent).join('/')}`}
+                          alt={`论文第 ${page.pageNumber} 页`}
+                        />
+                        {(paperBlocksByPage.get(page.pageNumber) ?? []).map((block) => (
+                          <TranslatedPaperBlockView
+                            key={block.index}
+                            block={block}
+                            pageWidth={page.width}
+                            pageHeight={page.height}
+                          />
+                        ))}
+                      </section>
+                    ))}
+                  </div>
+                </>
+              ) : (
+                <div className="center-empty reader-empty"><LoaderCircle className="spin" size={24} /><p>正在识别原 PDF 版面…</p></div>
+              )}
             </div>
           ) : (
             <div
               ref={readerRef}
-              className={`reader-content page-scroll${source.platform === 'paper' ? ' paper-reader-content' : ''}`}
+              className="reader-content page-scroll"
               onClick={(event) => {
                 const target = (event.target as HTMLElement).closest<HTMLElement>('[data-card-id]')
                 if (target?.dataset.cardId) void openRelatedCard(target.dataset.cardId)
@@ -696,72 +816,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
                 <h1>{source.title}</h1>
                 {source.excerpt ? <blockquote>{source.excerpt}</blockquote> : null}
               </header>
-              {source.platform === 'paper' && paperReading ? (
-                <>
-                  <div className={`paper-translation-banner ${paperReading.translationStatus}`}>
-                    <span className="paper-translation-symbol"><Languages size={17} /></span>
-                    <span>
-                      <strong>
-                        {paperReading.translationStatus === 'ready'
-                          ? '严谨学术译文已完成'
-                          : paperReading.translationStatus === 'failed'
-                            ? '后台翻译已中断'
-                            : paperReading.translationStatus === 'waiting-ai'
-                              ? '等待连接 AI'
-                              : '正在后台生成严谨学术译文'}
-                      </strong>
-                      <small>
-                        {paperReading.completedBlocks}/{paperReading.totalBlocks} 段 · {paperProgress}%
-                        {paperReading.translationError ? ` · ${paperReading.translationError}` : ' · 退出应用后下次会自动续传'}
-                      </small>
-                    </span>
-                    {['failed', 'waiting-ai'].includes(paperReading.translationStatus) ? (
-                      <button className="button ghost compact" onClick={() => void retryPaperTranslation()}>
-                        <RotateCcw size={14} /> 继续翻译
-                      </button>
-                    ) : null}
-                  </div>
-                  <div className={`paper-reading-blocks ${viewMode}`}>
-                    {paperBlocks.map((block) => (
-                      <section key={block.index} className="paper-reading-block" data-page={block.pageNumber}>
-                        <span className="paper-page-label">P. {block.pageNumber}</span>
-                        {viewMode === 'bilingual' ? (
-                          <div className="paper-parallel-text">
-                            <article className="paper-language english">
-                              <small>ENGLISH</small>
-                              <div dangerouslySetInnerHTML={{ __html: block.englishHtml }} />
-                            </article>
-                            <article className="paper-language chinese">
-                              <small>中文译文</small>
-                              {block.chineseHtml ? (
-                                <div dangerouslySetInnerHTML={{ __html: block.chineseHtml }} />
-                              ) : (
-                                <div className="paper-translation-placeholder">
-                                  {block.status === 'failed' ? '这一段翻译失败，点击上方“继续翻译”重试。' : '这段译文正在后台生成…'}
-                                </div>
-                              )}
-                            </article>
-                          </div>
-                        ) : viewMode === 'chinese' ? (
-                          <article className="paper-language chinese single">
-                            {block.chineseHtml ? (
-                              <div dangerouslySetInnerHTML={{ __html: block.chineseHtml }} />
-                            ) : (
-                              <div className="paper-translation-placeholder">
-                                <LoaderCircle className="spin" size={16} /> 译文正在生成；你可以先切到英文继续阅读。
-                              </div>
-                            )}
-                          </article>
-                        ) : (
-                          <article className="paper-language english single">
-                            <div dangerouslySetInnerHTML={{ __html: block.englishHtml }} />
-                          </article>
-                        )}
-                      </section>
-                    ))}
-                  </div>
-                </>
-              ) : readerHtml ? (
+              {readerHtml ? (
                 <div className="reader-article" dangerouslySetInnerHTML={{ __html: readerHtml }} />
               ) : (
                 <div className="center-empty reader-empty">

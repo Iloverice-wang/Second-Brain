@@ -1882,6 +1882,77 @@ kbd {
   background: var(--danger-soft);
 }
 
+.translated-paper-scroll {
+  height: 100%;
+  overflow: auto;
+  padding: 14px clamp(18px, 3vw, 40px) 44px;
+  background: #e7e3db;
+}
+
+.paper-translation-banner.compact-layout {
+  position: sticky;
+  z-index: 8;
+  top: 0;
+  max-width: 880px;
+  margin: 0 auto 14px;
+  padding: 9px 12px;
+  border: 1px solid color-mix(in srgb, var(--line) 82%, transparent);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--surface-raised) 94%, transparent);
+  box-shadow: 0 6px 18px rgb(31 35 31 / 7%);
+  backdrop-filter: blur(14px);
+}
+
+.paper-translation-banner.compact-layout .paper-translation-symbol {
+  width: 28px;
+  height: 28px;
+}
+
+.translated-paper-pages {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 20px;
+}
+
+.translated-paper-page {
+  position: relative;
+  width: min(100%, 880px);
+  flex: none;
+  overflow: hidden;
+  background: #fff;
+  box-shadow: 0 2px 3px rgb(27 32 28 / 8%), 0 14px 34px rgb(27 32 28 / 11%);
+}
+
+.translated-paper-page > img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  user-select: none;
+}
+
+.translated-paper-block {
+  position: absolute;
+  z-index: 2;
+  overflow: hidden;
+  padding: 0.04em 0.08em;
+  font-family: 'Songti SC', STSong, 'Noto Serif CJK SC', serif;
+  font-weight: 400;
+  letter-spacing: 0;
+  text-align: justify;
+  text-justify: inter-ideograph;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  -webkit-font-smoothing: antialiased;
+  cursor: text;
+}
+
+.paper-inline-citation {
+  color: #245da8;
+}
+
 .paper-reading-blocks {
   max-width: 1040px;
   margin: 0 auto;

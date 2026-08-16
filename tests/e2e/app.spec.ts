@@ -6,7 +6,7 @@ import { ZhijiDatabase } from '../../src/main/database'
 
 const makeTextPdf = (text: string): Buffer => {
   const escaped = text.replaceAll('\\', '\\\\').replaceAll('(', '\\(').replaceAll(')', '\\)')
-  const stream = `BT /F1 14 Tf 72 720 Td (${escaped}) Tj ET`
+  const stream = `BT /F1 10 Tf 72 720 Td (${escaped}) Tj ET`
   const objects = [
     '<< /Type /Catalog /Pages 2 0 R >>',
     '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
@@ -215,7 +215,7 @@ test('offers whole-source knowledge candidates before completing a read', async 
   }
 })
 
-test('searches, downloads, translates, and reads an open paper bilingually', async () => {
+test('searches, downloads, and reads an open paper as English and layout-preserving Chinese PDFs', async () => {
   const dataDirectory = join(process.cwd(), 'test-results', 'electron-paper-data')
   rmSync(dataDirectory, { recursive: true, force: true })
   mkdirSync(dataDirectory, { recursive: true })
@@ -254,8 +254,8 @@ test('searches, downloads, translates, and reads an open paper bilingually', asy
       for await (const chunk of request) chunks.push(Buffer.from(chunk))
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { messages?: Array<{ content?: string }> }
       const system = body.messages?.[0]?.content ?? ''
-      const content = system.includes('英文学术论文译者')
-        ? 'DEL 会为自投机解码动态选择退出层与推测长度。'
+      const content = system.includes('专业学术译者')
+        ? JSON.stringify({ translations: [{ index: 0, chinese: 'DEL 会为自投机解码动态选择退出层与推测长度。' }] })
         : JSON.stringify({ suggestedTitle: '不应替换论文原题', cards: [{
             title: '动态退出层', aliases: ['Dynamic Exit Layer', 'DEL'],
             body: '根据当前上下文动态选择用于起草的退出层。', relationTitles: ['投机解码'],
@@ -293,26 +293,36 @@ test('searches, downloads, translates, and reads an open paper bilingually', asy
     await page.getByRole('button', { name: '搜索论文' }).click()
     await expect(page.getByRole('heading', { name: /DEL: Context-Aware Dynamic Exit Layer/ })).toBeVisible()
     await page.getByRole('button', { name: '下载并阅读' }).click()
-    await expect(page.getByRole('button', { name: '中英对照' })).toHaveClass(/is-active/, { timeout: 15_000 })
-    await expect(page.locator('.paper-language.english')).toContainText('DEL dynamically selects the exit layer')
-    await expect(page.locator('.paper-language.chinese')).toContainText('DEL 会为自投机解码动态选择退出层', { timeout: 15_000 })
-    await expect(page.getByText('严谨学术译文已完成')).toBeVisible()
+    await expect(page.getByRole('button', { name: '英文', exact: true })).toHaveClass(/is-active/, { timeout: 15_000 })
+    await expect(page.getByRole('button', { name: '中英对照' })).toHaveCount(0)
+    await expect.poll(async () => page.evaluate(() => window.zhiji.browserState())).toMatchObject({
+      visible: true,
+      url: expect.stringContaining('paper.pdf')
+    })
 
     const source = (await page.evaluate(() => window.zhiji.listSources()))[0]
     expect(source.title).toContain('DEL: Context-Aware')
+    await expect.poll(async () => page.evaluate(
+      (sourceId) => window.zhiji.getPaperReading(sourceId).then((value) => value?.translationStatus),
+      source.id
+    ), { timeout: 20_000 }).toBe('ready')
     const reading = await page.evaluate((sourceId) => window.zhiji.getPaperReading(sourceId), source.id)
     expect(reading?.translationStatus).toBe('ready')
     expect(reading?.completedBlocks).toBe(reading?.totalBlocks)
+    expect(reading?.pages).toHaveLength(1)
+    expect(reading?.translatedPdfReady).toBe(true)
 
     await page.getByRole('button', { name: '中文', exact: true }).click()
-    await expect(page.locator('.paper-language.chinese.single')).toContainText('动态选择退出层')
-    await page.getByRole('button', { name: '原 PDF' }).click()
     await expect.poll(async () => page.evaluate(() => window.zhiji.browserState())).toMatchObject({
       visible: true,
-      url: expect.stringContaining('zhiji-asset://source/')
+      url: expect.stringContaining('translated.pdf')
     })
-    await page.getByRole('button', { name: '中英对照' }).click()
-    await page.screenshot({ path: join(process.cwd(), 'test-results', 'paper-bilingual.png'), fullPage: true })
+    await page.getByRole('button', { name: '英文', exact: true }).click()
+    await expect.poll(async () => page.evaluate(() => window.zhiji.browserState())).toMatchObject({
+      visible: true,
+      url: expect.stringContaining('paper.pdf')
+    })
+    await page.screenshot({ path: join(process.cwd(), 'test-results', 'paper-pdf-modes.png'), fullPage: true })
   } finally {
     await electronApp.close()
     await new Promise<void>((resolve) => server.close(() => resolve()))

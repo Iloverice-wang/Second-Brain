@@ -87,7 +87,7 @@ const createWindow = (): void => {
     height: 940,
     minWidth: 1120,
     minHeight: 720,
-    show: false,
+    show: true,
     title: '知迹',
     titleBarStyle: 'hiddenInset',
     trafficLightPosition: { x: 18, y: 18 },
@@ -113,7 +113,6 @@ const createWindow = (): void => {
     event.preventDefault()
     if (isExternalHttpUrl(url)) void shell.openExternal(url)
   })
-  mainWindow.once('ready-to-show', () => mainWindow?.show())
   mainWindow.once('close', () => browser?.destroy())
   mainWindow.on('closed', () => {
     browser = null
@@ -272,7 +271,7 @@ const registerIpc = (): void => {
   handle('settings:save', (_event, input) => {
     const services = requireServices()
     const result = services.ai.saveSettings(input)
-    services.papers.resumeTranslations()
+    void services.papers.resumeTranslations()
     return result
   })
   handle('settings:test-ai', () => requireServices().ai.testConnection())
@@ -292,11 +291,17 @@ const registerIpc = (): void => {
     requireServices().ai.cancelChat(conversationId)
   )
 
-  handle('browser:show', async (_event, sourceId: string) => {
+  handle('browser:show', async (_event, sourceId: string, paperLanguage: 'english' | 'chinese' = 'english') => {
     const services = requireServices()
     const source = services.database.getSource(sourceId)
     if (!source) throw new Error('信息源不存在')
-    return services.browser.show(source)
+    const paperPath = source.platform === 'paper' && paperLanguage === 'chinese'
+      ? services.papers.translatedPdfPath(sourceId)
+      : null
+    if (source.platform === 'paper' && paperLanguage === 'chinese' && !paperPath) {
+      throw new Error('中文 PDF 还在生成，请稍后再试')
+    }
+    return services.browser.show(source, paperPath)
   })
   handle('browser:hide', () => requireServices().browser.hide())
   handle('browser:back', () => requireServices().browser.back())
@@ -343,29 +348,42 @@ const registerIpc = (): void => {
   handle('data:reveal', () => shell.openPath(app.getPath('userData')))
 }
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   const databasePath = join(app.getPath('userData'), 'zhiji.sqlite')
   database = new ZhijiDatabase(databasePath)
   const ocr = new OcrService()
   sources = new SourceService(database, ocr)
   ai = new AiService(database, new ApiKeyStore())
-  ai.resumeSourceKnowledgeDrafts()
   papers = new PaperService(database, sources, ai)
-  papers.resumeTranslations()
   backup = new BackupService(database, sources.sourceRoot)
   weixin = new WeixinInboxService(database, (count) => {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('inbox:changed', count)
   })
-  weixin.start()
   registerProtocol()
   registerIpc()
   const openedAtLogin = app.getLoginItemSettings().wasOpenedAtLogin
-  if (process.argv.includes('--background') || openedAtLogin) void app.dock?.hide()
+  if (process.argv.includes('--background') || (openedAtLogin && !process.argv.includes('--force-ui'))) void app.dock?.hide()
   else createWindow()
+  const resumeBackgroundServices = (): void => {
+    void papers?.resumeTranslations()
+    weixin?.start()
+  }
+  if (!process.argv.includes('--skip-background')) {
+    if (mainWindow) {
+      mainWindow.webContents.once('did-finish-load', () => setTimeout(resumeBackgroundServices, 3_000))
+    } else {
+      resumeBackgroundServices()
+    }
+  }
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
   })
+}).catch((error) => {
+  const message = error instanceof Error ? error.stack || error.message : String(error)
+  console.error('知迹启动失败', message)
+  dialog.showErrorBox('知迹启动失败', message)
+  app.quit()
 })
 
 app.on('second-instance', () => createWindow())

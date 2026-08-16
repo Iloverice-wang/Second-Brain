@@ -1,8 +1,11 @@
 import { JSDOM } from 'jsdom'
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
 import type { ImportResult, PaperReadingData, PaperSearchResult } from '../shared/types'
 import { AiService } from './ai-service'
 import { ZhijiDatabase } from './database'
 import { SourceService } from './source-service'
+import { generateTranslatedPaperPdf } from './paper-pdf'
 
 type Fetcher = typeof fetch
 type JsonRecord = Record<string, unknown>
@@ -72,9 +75,15 @@ const abstractFromInvertedIndex = (value: unknown): string | null => {
 const errorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error)
 
+const citationTokens = (value: string): string[] =>
+  [...value.matchAll(/\[(?:\d+[a-z]?(?:\s*[,;–—-]\s*\d+[a-z]?)+|\d+[a-z]?)\]|\((?:[^()]|\([^()]*\)){0,90}\b(?:19|20)\d{2}[a-z]?(?:[^()]|\([^()]*\)){0,40}\)|https?:\/\/\S+|doi:\s*\S+/giu)]
+    .map((match) => match[0])
+
 export class PaperService {
   private readonly searchCache = new Map<string, PaperSearchResult>()
   private readonly translationJobs = new Map<string, Promise<void>>()
+  private readonly layoutJobs = new Map<string, Promise<void>>()
+  private readonly translationTimers = new Map<string, ReturnType<typeof setTimeout>>()
 
   constructor(
     private database: ZhijiDatabase,
@@ -148,24 +157,38 @@ export class PaperService {
     const result = await this.sources.importPaperPdf(paper, bytes)
     if (result.source.status === 'ready') {
       this.ai.startSourceKnowledgeDrafts(result.source.id)
-      this.startTranslation(result.source.id)
+      this.scheduleTranslation(result.source.id)
     }
     return result
   }
 
-  getReading(sourceId: string): PaperReadingData | null {
-    return this.database.getPaperReading(sourceId)
-  }
-
-  retryTranslation(sourceId: string): PaperReadingData | null {
+  async getReading(sourceId: string): Promise<PaperReadingData | null> {
     if (!this.database.getPaperReading(sourceId)) return null
-    this.database.resetFailedPaperBlocks(sourceId)
-    this.startTranslation(sourceId)
-    return this.database.getPaperReading(sourceId)
+    await this.ensureLayout(sourceId)
+    const reading = this.readingWithPdfState(sourceId)
+    if (reading && (reading.translationStatus !== 'ready' || !reading.translatedPdfReady)) {
+      this.scheduleTranslation(sourceId)
+    }
+    return reading
   }
 
-  resumeTranslations(): void {
-    for (const sourceId of this.database.listPapersNeedingTranslation()) this.startTranslation(sourceId)
+  async retryTranslation(sourceId: string): Promise<PaperReadingData | null> {
+    if (!this.database.getPaperReading(sourceId)) return null
+    await this.ensureLayout(sourceId)
+    this.database.resetFailedPaperBlocks(sourceId)
+    this.scheduleTranslation(sourceId)
+    return this.readingWithPdfState(sourceId)
+  }
+
+  async resumeTranslations(): Promise<void> {
+    for (const sourceId of this.database.listPapersNeedingTranslation()) {
+      try {
+        await this.ensureLayout(sourceId)
+        this.scheduleTranslation(sourceId)
+      } catch (error) {
+        this.database.setPaperTranslationStatus(sourceId, 'failed', errorMessage(error))
+      }
+    }
   }
 
   startTranslation(sourceId: string): void {
@@ -175,38 +198,109 @@ export class PaperService {
     void job.catch(() => undefined)
   }
 
+  private scheduleTranslation(sourceId: string, delay = 500): void {
+    if (this.translationJobs.has(sourceId) || this.translationTimers.has(sourceId)) return
+    const timer = setTimeout(() => {
+      this.translationTimers.delete(sourceId)
+      this.startTranslation(sourceId)
+    }, delay)
+    this.translationTimers.set(sourceId, timer)
+  }
+
   private async translate(sourceId: string): Promise<void> {
-    const paper = this.database.getPaperReading(sourceId)
-    if (!paper || paper.translationStatus === 'ready') return
+    try {
+      await this.ensureLayout(sourceId)
+    } catch (error) {
+      this.database.setPaperTranslationStatus(sourceId, 'failed', errorMessage(error))
+      return
+    }
+    const paper = this.readingWithPdfState(sourceId)
+    if (!paper || (paper.translationStatus === 'ready' && paper.translatedPdfReady)) return
     if (!this.ai.hasApiKey()) {
       this.database.setPaperTranslationStatus(sourceId, 'waiting-ai', '学术翻译需要 AI，请先在设置中配置 API Key')
       return
     }
     this.database.setPaperTranslationStatus(sourceId, 'translating')
-    for (const block of this.database.getPaperBlocksNeedingTranslation(sourceId)) {
+    const pending = this.database.getPaperBlocksNeedingTranslation(sourceId)
+    const batches: typeof pending[] = []
+    let batch: typeof pending = []
+    let characters = 0
+    for (const block of pending) {
+      if (batch.length && (batch.length >= 6 || characters + block.english.length > 8_000)) {
+        batches.push(batch)
+        batch = []
+        characters = 0
+      }
+      batch.push(block)
+      characters += block.english.length
+    }
+    if (batch.length) batches.push(batch)
+
+    for (const entries of batches) {
       try {
-        this.database.setPaperBlockTranslation({ sourceId, index: block.index, status: 'translating', error: null })
-        const chinese = await this.ai.translateAcademicText(block.english)
-        this.database.setPaperBlockTranslation({
-          sourceId,
-          index: block.index,
-          chinese,
-          status: 'ready',
-          error: null
-        })
+        for (const block of entries) {
+          this.database.setPaperBlockTranslation({ sourceId, index: block.index, status: 'translating', error: null })
+        }
+        const translations = await this.ai.translateAcademicParagraphs(
+          entries.map((block) => ({ index: block.index, text: block.english }))
+        )
+        for (const translation of translations) {
+          const original = entries.find((block) => block.index === translation.index)
+          const missingCitation = original && citationTokens(original.english)
+            .find((citation) => !translation.chinese.includes(citation))
+          if (missingCitation) {
+            throw new Error(`AI 改动了原文引用 ${missingCitation}，已拒绝写入并等待重试`)
+          }
+          this.database.setPaperBlockTranslation({
+            sourceId,
+            index: translation.index,
+            chinese: translation.chinese,
+            status: 'ready',
+            error: null
+          })
+        }
       } catch (error) {
         const message = errorMessage(error)
-        this.database.setPaperBlockTranslation({
-          sourceId,
-          index: block.index,
-          status: 'failed',
-          error: message
-        })
+        for (const block of entries) {
+          this.database.setPaperBlockTranslation({
+            sourceId,
+            index: block.index,
+            status: 'failed',
+            error: message
+          })
+        }
         this.database.setPaperTranslationStatus(sourceId, 'failed', message)
         return
       }
     }
-    this.database.setPaperTranslationStatus(sourceId, 'ready')
+    try {
+      const reading = this.database.getPaperReading(sourceId)
+      if (!reading) return
+      await generateTranslatedPaperPdf(reading, this.sources.sourceDirectory(sourceId))
+      this.database.setPaperTranslationStatus(sourceId, 'ready')
+    } catch (error) {
+      this.database.setPaperTranslationStatus(sourceId, 'failed', `中文 PDF 生成失败：${errorMessage(error)}`)
+    }
+  }
+
+  translatedPdfPath(sourceId: string): string | null {
+    const path = join(this.sources.sourceDirectory(sourceId), 'translated.pdf')
+    return existsSync(path) ? path : null
+  }
+
+  private readingWithPdfState(sourceId: string): PaperReadingData | null {
+    const reading = this.database.getPaperReading(sourceId)
+    if (!reading) return null
+    return { ...reading, translatedPdfReady: Boolean(this.translatedPdfPath(sourceId)) }
+  }
+
+  private async ensureLayout(sourceId: string): Promise<void> {
+    if (this.database.hasPaperLayout(sourceId)) return
+    const existing = this.layoutJobs.get(sourceId)
+    if (existing) return existing
+    const job = this.sources.preparePaperLayout(sourceId).finally(() => this.layoutJobs.delete(sourceId))
+    this.layoutJobs.set(sourceId, job)
+    return job
   }
 
   private async searchOpenAlex(query: string): Promise<PaperSearchResult[]> {

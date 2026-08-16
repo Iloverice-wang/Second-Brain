@@ -8,6 +8,7 @@ import type {
   KnowledgeCard,
   KnowledgeCardDraft,
   KnowledgeCardSummary,
+  PaperLayoutPage,
   PaperReadingBlock,
   PaperReadingData,
   PaperSearchResult,
@@ -217,6 +218,15 @@ export class ZhijiDatabase {
         PRIMARY KEY(source_id, block_index)
       );
 
+      CREATE TABLE IF NOT EXISTS paper_pages (
+        source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+        page_number INTEGER NOT NULL,
+        width REAL NOT NULL,
+        height REAL NOT NULL,
+        image_asset TEXT NOT NULL,
+        PRIMARY KEY(source_id, page_number)
+      );
+
       CREATE TABLE IF NOT EXISTS inbox_items (
         id TEXT PRIMARY KEY,
         message_id TEXT UNIQUE,
@@ -275,6 +285,21 @@ export class ZhijiDatabase {
       CREATE INDEX IF NOT EXISTS idx_paper_translation_status ON paper_metadata(translation_status, updated_at);
       CREATE INDEX IF NOT EXISTS idx_paper_blocks_status ON paper_blocks(source_id, status, block_index);
     `)
+
+    const paperBlockColumns = new Set(
+      (this.db.prepare('PRAGMA table_info(paper_blocks)').all() as Row[]).map((row) => stringValue(row.name))
+    )
+    const addPaperBlockColumn = (name: string, declaration: string): void => {
+      if (!paperBlockColumns.has(name)) this.db.exec(`ALTER TABLE paper_blocks ADD COLUMN ${name} ${declaration}`)
+    }
+    addPaperBlockColumn('x', 'REAL NOT NULL DEFAULT 0')
+    addPaperBlockColumn('y', 'REAL NOT NULL DEFAULT 0')
+    addPaperBlockColumn('width', 'REAL NOT NULL DEFAULT 0')
+    addPaperBlockColumn('height', 'REAL NOT NULL DEFAULT 0')
+    addPaperBlockColumn('font_size', 'REAL NOT NULL DEFAULT 9.5')
+    addPaperBlockColumn('line_height', 'REAL NOT NULL DEFAULT 11.4')
+    addPaperBlockColumn('background_color', "TEXT NOT NULL DEFAULT '#ffffff'")
+    addPaperBlockColumn('text_color', "TEXT NOT NULL DEFAULT '#171a18'")
 
     const defaults: Record<string, string> = {
       ai_base_url: process.env.ZHIJI_AI_BASE_URL || 'https://api.deepseek.com',
@@ -409,7 +434,19 @@ export class ZhijiDatabase {
   savePaper(input: {
     sourceId: string
     paper: PaperSearchResult
-    blocks: Array<{ pageNumber: number; english: string }>
+    pages?: PaperLayoutPage[]
+    blocks: Array<{
+      pageNumber: number
+      english: string
+      x?: number
+      y?: number
+      width?: number
+      height?: number
+      fontSize?: number
+      lineHeight?: number
+      backgroundColor?: string
+      textColor?: string
+    }>
   }): PaperReadingData {
     const timestamp = now()
     this.transaction(() => {
@@ -437,12 +474,24 @@ export class ZhijiDatabase {
       )
       const insertBlock = this.db.prepare(
         `INSERT INTO paper_blocks(
-          source_id, block_index, page_number, english, chinese, status, error, updated_at
-        ) VALUES (?, ?, ?, ?, NULL, 'idle', NULL, ?)`
+          source_id, block_index, page_number, english, chinese, status, error, updated_at,
+          x, y, width, height, font_size, line_height, background_color, text_color
+        ) VALUES (?, ?, ?, ?, NULL, 'idle', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       input.blocks.forEach((block, index) => {
-        insertBlock.run(input.sourceId, index, block.pageNumber, block.english, timestamp)
+        insertBlock.run(
+          input.sourceId, index, block.pageNumber, block.english, timestamp,
+          block.x ?? 0, block.y ?? 0, block.width ?? 0, block.height ?? 0,
+          block.fontSize ?? 9.5, block.lineHeight ?? 11.4,
+          block.backgroundColor ?? '#ffffff', block.textColor ?? '#171a18'
+        )
       })
+      const insertPage = this.db.prepare(
+        'INSERT INTO paper_pages(source_id, page_number, width, height, image_asset) VALUES (?, ?, ?, ?, ?)'
+      )
+      for (const page of input.pages ?? []) {
+        insertPage.run(input.sourceId, page.pageNumber, page.width, page.height, page.imageAsset)
+      }
     })
     return this.getPaperReading(input.sourceId) as PaperReadingData
   }
@@ -472,6 +521,9 @@ export class ZhijiDatabase {
     const blocks = this.db.prepare(
       'SELECT * FROM paper_blocks WHERE source_id = ? ORDER BY block_index'
     ).all(sourceId) as Row[]
+    const pages = this.db.prepare(
+      'SELECT * FROM paper_pages WHERE source_id = ? ORDER BY page_number'
+    ).all(sourceId) as Row[]
     return {
       sourceId,
       provider: stringValue(row.provider) as PaperReadingData['provider'],
@@ -490,15 +542,74 @@ export class ZhijiDatabase {
       translationError: nullableString(row.translation_error),
       completedBlocks: numberValue(row.completed_blocks),
       totalBlocks: numberValue(row.total_blocks),
+      translatedPdfReady: false,
+      pages: pages.map((page): PaperLayoutPage => ({
+        pageNumber: numberValue(page.page_number),
+        width: numberValue(page.width),
+        height: numberValue(page.height),
+        imageAsset: stringValue(page.image_asset)
+      })),
       blocks: blocks.map((block): PaperReadingBlock => ({
         index: numberValue(block.block_index),
         pageNumber: numberValue(block.page_number),
         english: stringValue(block.english),
         chinese: nullableString(block.chinese),
+        x: numberValue(block.x),
+        y: numberValue(block.y),
+        width: numberValue(block.width),
+        height: numberValue(block.height),
+        fontSize: numberValue(block.font_size),
+        lineHeight: numberValue(block.line_height),
+        backgroundColor: stringValue(block.background_color) || '#ffffff',
+        textColor: stringValue(block.text_color) || '#171a18',
         status: stringValue(block.status) as PaperReadingBlock['status'],
         error: nullableString(block.error)
       }))
     }
+  }
+
+  hasPaperLayout(sourceId: string): boolean {
+    const row = this.db.prepare(
+      'SELECT COUNT(*) AS count FROM paper_pages WHERE source_id = ?'
+    ).get(sourceId) as Row | undefined
+    return numberValue(row?.count) > 0
+  }
+
+  replacePaperLayout(input: {
+    sourceId: string
+    pages: PaperLayoutPage[]
+    blocks: Array<Omit<PaperReadingBlock, 'index' | 'chinese' | 'status' | 'error'>>
+  }): PaperReadingData {
+    const timestamp = now()
+    this.transaction(() => {
+      this.db.prepare('DELETE FROM paper_pages WHERE source_id = ?').run(input.sourceId)
+      this.db.prepare('DELETE FROM paper_blocks WHERE source_id = ?').run(input.sourceId)
+      const insertPage = this.db.prepare(
+        'INSERT INTO paper_pages(source_id, page_number, width, height, image_asset) VALUES (?, ?, ?, ?, ?)'
+      )
+      for (const page of input.pages) {
+        insertPage.run(input.sourceId, page.pageNumber, page.width, page.height, page.imageAsset)
+      }
+      const insertBlock = this.db.prepare(
+        `INSERT INTO paper_blocks(
+          source_id, block_index, page_number, english, chinese, status, error, updated_at,
+          x, y, width, height, font_size, line_height, background_color, text_color
+        ) VALUES (?, ?, ?, ?, NULL, 'idle', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      input.blocks.forEach((block, index) => {
+        insertBlock.run(
+          input.sourceId, index, block.pageNumber, block.english, timestamp,
+          block.x, block.y, block.width, block.height, block.fontSize, block.lineHeight,
+          block.backgroundColor, block.textColor
+        )
+      })
+      this.db.prepare(
+        `UPDATE paper_metadata
+         SET translation_status = 'idle', translation_error = NULL, updated_at = ?
+         WHERE source_id = ?`
+      ).run(timestamp, input.sourceId)
+    })
+    return this.getPaperReading(input.sourceId) as PaperReadingData
   }
 
   listPapersNeedingTranslation(): string[] {

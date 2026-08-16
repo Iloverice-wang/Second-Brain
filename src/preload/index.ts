@@ -47,7 +47,7 @@ const api: ZhijiApi = {
     ipcRenderer.on('ai:chat-event', listener)
     return () => ipcRenderer.removeListener('ai:chat-event', listener)
   },
-  showBrowser: (sourceId) => ipcRenderer.invoke('browser:show', sourceId),
+  showBrowser: (sourceId, paperLanguage) => ipcRenderer.invoke('browser:show', sourceId, paperLanguage),
   hideBrowser: () => ipcRenderer.invoke('browser:hide'),
   browserBack: () => ipcRenderer.invoke('browser:back'),
   browserForward: () => ipcRenderer.invoke('browser:forward'),

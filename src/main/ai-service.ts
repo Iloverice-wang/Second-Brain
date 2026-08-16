@@ -223,6 +223,53 @@ ${memoryContext}`
     return translated
   }
 
+  async translateAcademicParagraphs(
+    paragraphs: Array<{ index: number; text: string }>
+  ): Promise<Array<{ index: number; chinese: string }>> {
+    if (!paragraphs.length) return []
+    const completion = await this.client().chat.completions.create({
+      model: this.getSettings().model,
+      response_format: { type: 'json_object' },
+      messages: [
+        {
+          role: 'system',
+          content: `你是计算机科学与人工智能领域的专业学术译者。输入是从英文学术论文中精确筛选出的“正文段落”，标题、作者、章节标题、图表、公式、脚注和参考文献不会交给你。请逐段翻译为准确、自然、严谨的简体中文。
+
+必须遵守：
+1. 不总结、不省略、不扩写，不改变论断强弱、条件、因果关系或实验结论。
+2. 使用学术界通行的专业术语并在所有段落中保持术语一致；模型名、算法名、数据集名、缩写、变量、公式、代码和单位保留原文。
+3. 文中引用必须逐字保留，包括方括号编号、作者—年份引用、URL、DOI、图表编号和章节编号；不得翻译作者名或改变引用顺序。
+4. 不添加“译文”“注”等说明，不添加 Markdown，不重复英文原文。
+5. 每个输入 index 必须恰好返回一次，不能合并或拆分段落。
+
+只输出以下 JSON：
+{"translations":[{"index":0,"chinese":"对应的中文正文"}]}`
+        },
+        { role: 'user', content: JSON.stringify({ paragraphs }) }
+      ]
+    })
+    const content = completion.choices[0]?.message?.content?.trim()
+    if (!content) throw new Error('AI 没有返回论文译文')
+    let payload: { translations?: unknown }
+    try {
+      payload = JSON.parse(content) as { translations?: unknown }
+    } catch {
+      throw new Error('AI 返回的论文译文格式不正确')
+    }
+    if (!Array.isArray(payload.translations)) throw new Error('AI 返回的论文译文缺少段落列表')
+    const translations = payload.translations.flatMap((value): Array<{ index: number; chinese: string }> => {
+      if (!value || typeof value !== 'object') return []
+      const entry = value as { index?: unknown; chinese?: unknown }
+      if (!Number.isInteger(entry.index) || typeof entry.chinese !== 'string' || !entry.chinese.trim()) return []
+      return [{ index: Number(entry.index), chinese: entry.chinese.trim() }]
+    })
+    const expected = new Set(paragraphs.map((paragraph) => paragraph.index))
+    if (translations.length !== expected.size || translations.some((entry) => !expected.has(entry.index))) {
+      throw new Error('AI 没有完整返回所有论文段落')
+    }
+    return translations
+  }
+
   async createCardDraft(input: {
     sourceId: string
     selectedText: string

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -6,6 +6,14 @@ import type { AiService } from './ai-service'
 import { ZhijiDatabase } from './database'
 import { PaperService } from './paper-service'
 import type { SourceService } from './source-service'
+
+vi.mock('./paper-pdf', () => ({
+  generateTranslatedPaperPdf: vi.fn(async (_reading: unknown, sourceDirectory: string) => {
+    const path = join(sourceDirectory, 'translated.pdf')
+    writeFileSync(path, '%PDF-1.4 translated-test')
+    return path
+  })
+}))
 
 const directories: string[] = []
 
@@ -113,7 +121,9 @@ describe('PaperService', () => {
     const ai = {
       hasApiKey: () => true,
       startSourceKnowledgeDrafts: vi.fn(),
-      translateAcademicText: vi.fn(async (text: string) => `严谨译文：${text}`)
+      translateAcademicParagraphs: vi.fn(async (paragraphs: Array<{ index: number; text: string }>) =>
+        paragraphs.map((paragraph) => ({ index: paragraph.index, chinese: `严谨译文：${paragraph.text}` }))
+      )
     } as unknown as AiService
     const sources = {
       importPaperPdf: vi.fn(async (paper, bytes) => {
@@ -128,10 +138,12 @@ describe('PaperService', () => {
         database.savePaper({
           sourceId: source.id,
           paper,
+          pages: [{ pageNumber: 1, width: 612, height: 792, imageAsset: 'paper-pages/page-001.png' }],
           blocks: [{ pageNumber: 1, english: 'English source text' }]
         })
         return { source: database.getSource(source.id)! }
-      })
+      }),
+      sourceDirectory: vi.fn(() => directory)
     } as unknown as SourceService
     const service = new PaperService(database, sources, ai, fetcher)
 
@@ -145,8 +157,11 @@ describe('PaperService', () => {
 
     const imported = await service.importPaper(results[0])
     expect(imported.source.platform).toBe('paper')
-    await vi.waitFor(() => expect(service.getReading(imported.source.id)?.translationStatus).toBe('ready'))
-    expect(service.getReading(imported.source.id)?.blocks[0]?.chinese).toContain('严谨译文')
+    await vi.waitFor(
+      async () => expect((await service.getReading(imported.source.id))?.translationStatus).toBe('ready'),
+      { timeout: 3_000 }
+    )
+    expect((await service.getReading(imported.source.id))?.blocks[0]?.chinese).toContain('严谨译文')
     expect(ai.startSourceKnowledgeDrafts).toHaveBeenCalledWith(imported.source.id)
     database.close()
   })

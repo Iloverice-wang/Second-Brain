@@ -25,6 +25,7 @@ import type {
 } from '../shared/types'
 import { ZhijiDatabase } from './database'
 import { OcrService } from './ocr'
+import { extractPaperLayout } from './paper-layout'
 
 export interface XiaohongshuNote {
   title: string
@@ -855,18 +856,11 @@ export class SourceService {
     writeFileSync(pdfPath, bytes)
 
     try {
-      const pages = await this.extractPdfPages(pdfPath)
-      const blocks = pages.flatMap((page) =>
-        this.splitPaperPage(page.text).map((english) => ({ pageNumber: page.pageNumber, english }))
-      )
-      if (!blocks.length) throw new Error('PDF 中没有可提取的文字；当前版本暂不支持纯扫描论文')
+      const layout = await extractPaperLayout(pdfPath, directory)
+      if (!layout.blocks.length) throw new Error('没有识别到可翻译的论文正文；纯扫描论文暂不支持版面翻译')
 
-      const text = pages
-        .map((page) => `[Page ${page.pageNumber}]\n${page.text}`)
-        .join('\n\n')
-      const html = `<article class="paper-document">${pages.map((page) =>
-        `<section class="paper-page" data-page="${page.pageNumber}"><p class="paper-page-number">Page ${page.pageNumber}</p>${this.textToHtml(page.text)}</section>`
-      ).join('')}</article>`
+      const text = layout.text
+      const html = this.textToHtml(text)
       const textPath = join(directory, 'article.txt')
       const articlePath = join(directory, 'article.html')
       writeFileSync(textPath, text, 'utf8')
@@ -882,13 +876,41 @@ export class SourceService {
         status: 'ready',
         content: text
       })
-      this.database.savePaper({ sourceId: source.id, paper, blocks })
+      this.database.savePaper({ sourceId: source.id, paper, pages: layout.pages, blocks: layout.blocks })
       return { source: this.database.getSource(source.id) as Source }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       this.database.updateSource(source.id, { status: 'failed', error: message, originalPath: pdfPath })
       return { source: this.database.getSource(source.id) as Source, warning: message }
     }
+  }
+
+  async preparePaperLayout(sourceId: string): Promise<void> {
+    const source = this.database.getSource(sourceId)
+    if (!source || source.platform !== 'paper' || !source.originalPath) {
+      throw new Error('没有找到论文原始 PDF')
+    }
+    const directory = this.sourceDirectory(sourceId)
+    const layout = await extractPaperLayout(source.originalPath, directory)
+    if (!layout.blocks.length) throw new Error('没有识别到可翻译的论文正文；纯扫描论文暂不支持版面翻译')
+    const textPath = join(directory, 'article.txt')
+    const articlePath = join(directory, 'article.html')
+    writeFileSync(textPath, layout.text, 'utf8')
+    writeFileSync(articlePath, this.textToHtml(layout.text), 'utf8')
+    for (const generated of ['translated.pdf', 'translated.html']) {
+      const path = join(directory, generated)
+      if (existsSync(path)) unlinkSync(path)
+    }
+    this.database.updateSource(sourceId, {
+      archivedHtmlPath: articlePath,
+      textPath,
+      excerpt: source.excerpt ?? layout.text.replace(/\s+/g, ' ').slice(0, 360),
+      wordCount: countWords(layout.text),
+      status: 'ready',
+      error: null,
+      content: layout.text
+    })
+    this.database.replacePaperLayout({ sourceId, pages: layout.pages, blocks: layout.blocks })
   }
 
   private async extractPdfText(filePath: string): Promise<string> {
@@ -940,29 +962,6 @@ export class SourceService {
       await task.destroy()
     }
     return pages
-  }
-
-  private splitPaperPage(text: string, maximum = 3200): string[] {
-    const normalized = text.replace(/\r/g, '').trim()
-    if (!normalized) return []
-    const blocks: string[] = []
-    let cursor = 0
-    while (cursor < normalized.length) {
-      let end = Math.min(cursor + maximum, normalized.length)
-      if (end < normalized.length) {
-        const boundaries = [
-          normalized.lastIndexOf('\n', end),
-          normalized.lastIndexOf('. ', end),
-          normalized.lastIndexOf('; ', end)
-        ]
-        const boundary = Math.max(...boundaries)
-        if (boundary > cursor + Math.floor(maximum * 0.55)) end = boundary + 1
-      }
-      const block = normalized.slice(cursor, end).trim()
-      if (block) blocks.push(block)
-      cursor = end
-    }
-    return blocks
   }
 
   private async captureFullPage(contents: WebContents, screenshotPath: string): Promise<void> {
