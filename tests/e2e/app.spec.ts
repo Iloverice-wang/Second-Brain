@@ -100,6 +100,86 @@ test('imports, archives, reads, and remembers a local article', async () => {
     await expect(page.getByRole('button', { name: '阅读模式' })).toHaveClass(/is-active/)
     await expect.poll(async () => page.evaluate(() => window.getSelection()?.toString() ?? ''), { timeout: 5_000 }).toContain('CUDA Graph 会把一组 GPU 操作记录成可重复提交的图')
 
+    const readerArticle = page.locator('.reader-article')
+    const crossNodeQuote = await readerArticle.evaluate((article) => {
+      const walker = document.createTreeWalker(article, NodeFilter.SHOW_TEXT)
+      const nodes: Text[] = []
+      let combined = ''
+      let current = walker.nextNode()
+      while (current) {
+        nodes.push(current as Text)
+        combined += current.nodeValue ?? ''
+        current = walker.nextNode()
+      }
+      const quoteStart = combined.indexOf('Graph 会把')
+      const quoteEnd = combined.indexOf('CPU 调度') + 'CPU 调度'.length
+      if (quoteStart < 0 || quoteEnd <= quoteStart) throw new Error('Cross-node selection quote was not found')
+      const boundary = (position: number): { node: Text; offset: number } => {
+        let cursor = 0
+        for (const node of nodes) {
+          const length = node.nodeValue?.length ?? 0
+          if (position <= cursor + length) return { node, offset: position - cursor }
+          cursor += length
+        }
+        throw new Error('Selection boundary was not found')
+      }
+      const start = boundary(quoteStart)
+      const end = boundary(quoteEnd)
+      const firstCharacter = document.createRange()
+      firstCharacter.setStart(start.node, start.offset)
+      firstCharacter.setEnd(start.node, start.offset + 1)
+      const lastCharacter = document.createRange()
+      lastCharacter.setStart(end.node, Math.max(0, end.offset - 1))
+      lastCharacter.setEnd(end.node, end.offset)
+      const firstRect = firstCharacter.getBoundingClientRect()
+      const lastRect = lastCharacter.getBoundingClientRect()
+      article.dispatchEvent(new PointerEvent('pointerdown', {
+        bubbles: true, composed: true, pointerId: 2, pointerType: 'mouse', button: 0, isPrimary: true,
+        clientX: firstRect.left + 1, clientY: firstRect.top + firstRect.height / 2
+      }))
+      const corruptedRange = document.createRange()
+      corruptedRange.setStart(nodes[0], 0)
+      corruptedRange.setEnd(end.node, end.offset)
+      const selection = window.getSelection()
+      selection?.removeAllRanges()
+      selection?.addRange(corruptedRange)
+      article.dispatchEvent(new PointerEvent('pointerup', {
+        bubbles: true, composed: true, pointerId: 2, pointerType: 'mouse', button: 0, isPrimary: true,
+        clientX: lastRect.right - 1, clientY: lastRect.top + lastRect.height / 2
+      }))
+      return window.getSelection()?.toString().trim() ?? ''
+    })
+    await page.waitForTimeout(2_200)
+    await readerArticle.evaluate((article) => {
+      const paragraphs = article.querySelectorAll('p')
+      const firstWalker = document.createTreeWalker(paragraphs[0], NodeFilter.SHOW_TEXT)
+      const firstText = firstWalker.nextNode()
+      const lastWalker = document.createTreeWalker(paragraphs[1], NodeFilter.SHOW_TEXT)
+      let endText: Text | null = null
+      let endOffset = 0
+      let current = lastWalker.nextNode()
+      while (current) {
+        const node = current as Text
+        const index = (node.nodeValue ?? '').indexOf('CPU 调度')
+        if (index >= 0) {
+          endText = node
+          endOffset = index + 'CPU 调度'.length
+          break
+        }
+        current = lastWalker.nextNode()
+      }
+      if (!(firstText instanceof Text) || !endText) throw new Error('Corrupted selection boundaries were not found')
+      const corruptedRange = document.createRange()
+      corruptedRange.setStart(firstText, 0)
+      corruptedRange.setEnd(endText, endOffset)
+      const selection = window.getSelection()
+      selection?.removeAllRanges()
+      selection?.addRange(corruptedRange)
+    })
+    await expect.poll(async () => page.evaluate(() => window.getSelection()?.toString().trim())).toBe(crossNodeQuote)
+    await page.getByRole('button', { name: '引用选中' }).click()
+    await expect(page.locator('.selection-context span')).toHaveText(crossNodeQuote)
+
     await page.getByRole('button', { name: '首页', exact: true }).click()
     await expect(page.getByText('CUDA Graph', { exact: true })).toBeVisible()
     await page.screenshot({ path: join(process.cwd(), 'test-results', 'home.png'), fullPage: true })

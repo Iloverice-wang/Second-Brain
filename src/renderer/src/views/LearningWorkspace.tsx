@@ -310,6 +310,7 @@ interface TextBoundary {
 
 interface ReaderSelectionSnapshot {
   text: string
+  indexedText: string
   start: number
   end: number
   prefix: string
@@ -359,11 +360,13 @@ const snapshotReaderRange = (root: HTMLElement, range: Range): ReaderSelectionSn
   const rawText = range.toString()
   const text = rawText.trim()
   if (!text) return null
-  const leadingWhitespace = rawText.indexOf(text)
-  const start = startEntry.start + range.startOffset + Math.max(0, leadingWhitespace)
-  const end = start + text.length
+  const start = startEntry.start + range.startOffset
+  const end = endEntry.start + range.endOffset
+  const indexedText = index.text.slice(start, end)
+  if (!indexedText || end <= start) return null
   return {
     text,
+    indexedText,
     start,
     end,
     prefix: index.text.slice(Math.max(0, start - 48), start),
@@ -374,23 +377,25 @@ const snapshotReaderRange = (root: HTMLElement, range: Range): ReaderSelectionSn
 const restoreReaderRange = (root: HTMLElement, snapshot: ReaderSelectionSnapshot): Range | null => {
   const index = readerTextIndex(root)
   let start = snapshot.start
-  if (index.text.slice(start, start + snapshot.text.length) !== snapshot.text) {
-    const context = `${snapshot.prefix}${snapshot.text}${snapshot.suffix}`
+  let end = snapshot.end
+  if (index.text.slice(start, end) !== snapshot.indexedText) {
+    const context = `${snapshot.prefix}${snapshot.indexedText}${snapshot.suffix}`
     const contextStart = context ? index.text.indexOf(context) : -1
     if (contextStart >= 0) {
       start = contextStart + snapshot.prefix.length
     } else {
       const candidates: number[] = []
-      let cursor = index.text.indexOf(snapshot.text)
+      let cursor = index.text.indexOf(snapshot.indexedText)
       while (cursor >= 0) {
         candidates.push(cursor)
-        cursor = index.text.indexOf(snapshot.text, cursor + 1)
+        cursor = index.text.indexOf(snapshot.indexedText, cursor + 1)
       }
       if (!candidates.length) return null
       start = candidates.sort((left, right) => Math.abs(left - snapshot.start) - Math.abs(right - snapshot.start))[0]
     }
+    end = start + snapshot.indexedText.length
   }
-  return rangeFromReaderOffsets(root, start, start + snapshot.text.length)
+  return rangeFromReaderOffsets(root, start, end)
 }
 
 const textBoundaryAtPoint = (x: number, y: number, root: HTMLElement | null): TextBoundary | null => {
@@ -431,6 +436,15 @@ const paperReadingRevision = (reading: PaperReadingData | null): string => readi
       reading.blocks.map((block) => [block.index, block.status, block.chinese, block.error])
     ])
   : 'null'
+
+const sourceAnalysisRevision = (analysis: SourceKnowledgeDrafts): string => JSON.stringify([
+  analysis.sourceId,
+  analysis.updatedAt,
+  analysis.status,
+  analysis.suggestedTitle,
+  analysis.error,
+  analysis.drafts.length
+])
 
 const canonicalDraftRelationTitles = (
   titles: string[],
@@ -579,6 +593,9 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
   const readerSelectionRestoringRef = useRef(false)
   const deferredPaperReadingRef = useRef<PaperReadingData | null | undefined>(undefined)
   const paperReadingRevisionRef = useRef('')
+  const deferredSourceAnalysisRef = useRef<SourceKnowledgeDrafts | undefined>(undefined)
+  const sourceAnalysisRevisionRef = useRef('')
+  const deferredSourceDetailRef = useRef<SourceDetail | undefined>(undefined)
   const chatEndRef = useRef<HTMLDivElement>(null)
   const pendingInteractionRef = useRef<{ question: string; selectedText: string | null } | null>(null)
   const streamingAnswerRef = useRef('')
@@ -600,12 +617,40 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     commitPaperReading(reading)
   }, [commitPaperReading])
 
-  const flushDeferredPaperReading = useCallback((): void => {
+  const commitSourceAnalysis = useCallback((analysis: SourceKnowledgeDrafts): void => {
+    const revision = sourceAnalysisRevision(analysis)
+    if (revision === sourceAnalysisRevisionRef.current) return
+    sourceAnalysisRevisionRef.current = revision
+    setSourceAnalysis(analysis)
+  }, [])
+
+  const receiveSourceAnalysis = useCallback((analysis: SourceKnowledgeDrafts): void => {
+    if (readerSelectionGestureRef.current || readerSelectionLockedRef.current) {
+      deferredSourceAnalysisRef.current = analysis
+      return
+    }
+    commitSourceAnalysis(analysis)
+  }, [commitSourceAnalysis])
+
+  const receiveSourceDetail = useCallback((detail: SourceDetail): void => {
+    if (readerSelectionGestureRef.current || readerSelectionLockedRef.current) {
+      deferredSourceDetailRef.current = detail
+      return
+    }
+    setSource(detail)
+  }, [])
+
+  const flushDeferredReaderUpdates = useCallback((): void => {
     const deferred = deferredPaperReadingRef.current
-    if (deferred === undefined) return
     deferredPaperReadingRef.current = undefined
-    commitPaperReading(deferred)
-  }, [commitPaperReading])
+    if (deferred !== undefined) commitPaperReading(deferred)
+    const deferredAnalysis = deferredSourceAnalysisRef.current
+    deferredSourceAnalysisRef.current = undefined
+    if (deferredAnalysis) commitSourceAnalysis(deferredAnalysis)
+    const deferredSource = deferredSourceDetailRef.current
+    deferredSourceDetailRef.current = undefined
+    if (deferredSource) setSource(deferredSource)
+  }, [commitPaperReading, commitSourceAnalysis])
 
   const restoreLockedReaderSelection = useCallback((): void => {
     if (!readerSelectionLockedRef.current || readerSelectionRestoringRef.current) return
@@ -656,6 +701,9 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     readerSelectionRestoringRef.current = false
     deferredPaperReadingRef.current = undefined
     paperReadingRevisionRef.current = ''
+    deferredSourceAnalysisRef.current = undefined
+    sourceAnalysisRevisionRef.current = ''
+    deferredSourceDetailRef.current = undefined
     analysisRequestedRef.current = null
   }, [initialQuote, sourceId])
 
@@ -692,11 +740,11 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
       readerSelectionRef.current = ''
       readerSelectionLockedRef.current = false
       readerSelectionSnapshotRef.current = null
-      flushDeferredPaperReading()
+      flushDeferredReaderUpdates()
     }
     document.addEventListener('pointerdown', releaseSelectionLock, true)
     return () => document.removeEventListener('pointerdown', releaseSelectionLock, true)
-  }, [flushDeferredPaperReading])
+  }, [flushDeferredReaderUpdates])
 
   useLayoutEffect(() => {
     restoreLockedReaderSelection()
@@ -722,10 +770,10 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     const loadAnalysis = async (): Promise<void> => {
       const result = await window.zhiji.getSourceKnowledgeDrafts(source.id)
       if (disposed) return
-      setSourceAnalysis(result)
+      receiveSourceAnalysis(result)
       if (result.suggestedTitle && result.suggestedTitle !== source.title) {
         const refreshed = await window.zhiji.getSource(source.id)
-        if (!disposed && refreshed) setSource(refreshed)
+        if (!disposed && refreshed) receiveSourceDetail(refreshed)
       }
       if (result.status === 'idle' && analysisRequestedRef.current !== source.id) {
         analysisRequestedRef.current = source.id
@@ -738,7 +786,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
       disposed = true
       window.clearInterval(timer)
     }
-  }, [source?.id, source?.status, source?.content])
+  }, [source?.id, source?.status, source?.content, source?.title, receiveSourceAnalysis, receiveSourceDetail])
 
   useEffect(() => {
     const webOriginalMode = source?.platform !== 'paper' && viewMode === 'original' && Boolean(source?.url)
@@ -970,7 +1018,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     }
     readerSelectionSnapshotRef.current = null
     readerSelectionLockedRef.current = false
-    flushDeferredPaperReading()
+    flushDeferredReaderUpdates()
   }
 
   const finishReaderSelection = (event: ReactPointerEvent<HTMLDivElement>): void => {
@@ -1021,7 +1069,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     readerSelectionRef.current = ''
     readerSelectionLockedRef.current = false
     readerSelectionSnapshotRef.current = null
-    flushDeferredPaperReading()
+    flushDeferredReaderUpdates()
     setSelectedText(text.slice(0, 12000))
     if (!text) notify('先在正文里选中一段文字', 'neutral')
     else notify('已把选中文字带给 AI', 'success')
