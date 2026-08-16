@@ -614,7 +614,7 @@ export class ZhijiDatabase {
 
   listPapersNeedingTranslation(): string[] {
     const rows = this.db.prepare(
-      "SELECT source_id FROM paper_metadata WHERE translation_status <> 'ready' ORDER BY updated_at"
+      "SELECT source_id FROM paper_metadata WHERE translation_status IN ('idle', 'waiting-ai', 'translating') ORDER BY updated_at"
     ).all() as Row[]
     return rows.map((row) => stringValue(row.source_id))
   }

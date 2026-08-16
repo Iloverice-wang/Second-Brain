@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -6,14 +6,6 @@ import type { AiService } from './ai-service'
 import { ZhijiDatabase } from './database'
 import { PaperService } from './paper-service'
 import type { SourceService } from './source-service'
-
-vi.mock('./paper-pdf', () => ({
-  generateTranslatedPaperPdf: vi.fn(async (_reading: unknown, sourceDirectory: string) => {
-    const path = join(sourceDirectory, 'translated.pdf')
-    writeFileSync(path, '%PDF-1.4 translated-test')
-    return path
-  })
-}))
 
 const directories: string[] = []
 
@@ -162,7 +154,81 @@ describe('PaperService', () => {
       { timeout: 3_000 }
     )
     expect((await service.getReading(imported.source.id))?.blocks[0]?.chinese).toContain('严谨译文')
+    expect(ai.translateAcademicParagraphs).toHaveBeenCalledWith([{ index: 0, text: 'English source text' }])
     expect(ai.startSourceKnowledgeDrafts).toHaveBeenCalledWith(imported.source.id)
+    database.close()
+  })
+
+  it('pauses on the exact failed paragraph until the reader explicitly retries', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'zhiji-paper-retry-'))
+    directories.push(directory)
+    const database = new ZhijiDatabase(join(directory, 'test.sqlite'))
+    const source = database.createSource({
+      kind: 'pdf',
+      platform: 'paper',
+      title: 'A resumable paper',
+      url: 'https://arxiv.org/abs/2601.00001'
+    })
+    database.updateSource(source.id, { status: 'ready', content: 'First paragraph\n\nSecond paragraph' })
+    database.savePaper({
+      sourceId: source.id,
+      paper: {
+        provider: 'arxiv',
+        providerId: 'arxiv:2601.00001',
+        title: 'A resumable paper',
+        authors: ['Researcher'],
+        year: 2026,
+        venue: 'arXiv',
+        abstract: null,
+        landingUrl: 'https://arxiv.org/abs/2601.00001',
+        pdfUrl: 'https://arxiv.org/pdf/2601.00001',
+        doi: null,
+        arxivId: '2601.00001',
+        citationCount: 0,
+        openAccess: true
+      },
+      pages: [{ pageNumber: 1, width: 612, height: 792, imageAsset: 'paper-pages/page-001.png' }],
+      blocks: [
+        { pageNumber: 1, english: 'First paragraph' },
+        { pageNumber: 1, english: 'Second paragraph' }
+      ]
+    })
+    const translateAcademicParagraphs = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('temporary provider failure'))
+    const ai = {
+      hasApiKey: () => true,
+      translateAcademicParagraphs
+    } as unknown as AiService
+    const sources = {
+      sourceDirectory: vi.fn(() => directory)
+    } as unknown as SourceService
+    const service = new PaperService(database, sources, ai)
+
+    service.startTranslation(source.id)
+    await vi.waitFor(
+      () => expect(database.getPaperReading(source.id)?.translationStatus).toBe('failed'),
+      { timeout: 1_000 }
+    )
+    expect(database.getPaperReading(source.id)?.blocks[0]?.status).toBe('failed')
+
+    await service.getReading(source.id)
+    await service.getReading(source.id)
+    await new Promise((resolve) => setTimeout(resolve, 650))
+    expect(translateAcademicParagraphs).toHaveBeenCalledTimes(1)
+
+    translateAcademicParagraphs.mockImplementation(async (paragraphs: Array<{ index: number; text: string }>) =>
+      paragraphs.map((paragraph) => ({ index: paragraph.index, chinese: `译文：${paragraph.text}` }))
+    )
+    await service.retryTranslation(source.id)
+    await vi.waitFor(
+      () => expect(database.getPaperReading(source.id)?.translationStatus).toBe('ready'),
+      { timeout: 2_000 }
+    )
+    expect(translateAcademicParagraphs.mock.calls.slice(1).map(([paragraphs]) => paragraphs)).toEqual([
+      [{ index: 0, text: 'First paragraph' }],
+      [{ index: 1, text: 'Second paragraph' }]
+    ])
     database.close()
   })
 })

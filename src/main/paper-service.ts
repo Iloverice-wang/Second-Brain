@@ -5,7 +5,6 @@ import type { ImportResult, PaperReadingData, PaperSearchResult } from '../share
 import { AiService } from './ai-service'
 import { ZhijiDatabase } from './database'
 import { SourceService } from './source-service'
-import { generateTranslatedPaperPdf } from './paper-pdf'
 
 type Fetcher = typeof fetch
 type JsonRecord = Record<string, unknown>
@@ -166,7 +165,7 @@ export class PaperService {
     if (!this.database.getPaperReading(sourceId)) return null
     await this.ensureLayout(sourceId)
     const reading = this.readingWithPdfState(sourceId)
-    if (reading && (reading.translationStatus !== 'ready' || !reading.translatedPdfReady)) {
+    if (reading && ['idle', 'translating'].includes(reading.translationStatus)) {
       this.scheduleTranslation(sourceId)
     }
     return reading
@@ -215,72 +214,46 @@ export class PaperService {
       return
     }
     const paper = this.readingWithPdfState(sourceId)
-    if (!paper || (paper.translationStatus === 'ready' && paper.translatedPdfReady)) return
+    if (!paper || paper.translationStatus === 'ready') return
     if (!this.ai.hasApiKey()) {
       this.database.setPaperTranslationStatus(sourceId, 'waiting-ai', '学术翻译需要 AI，请先在设置中配置 API Key')
       return
     }
     this.database.setPaperTranslationStatus(sourceId, 'translating')
     const pending = this.database.getPaperBlocksNeedingTranslation(sourceId)
-    const batches: typeof pending[] = []
-    let batch: typeof pending = []
-    let characters = 0
     for (const block of pending) {
-      if (batch.length && (batch.length >= 3 || characters + block.english.length > 4_200)) {
-        batches.push(batch)
-        batch = []
-        characters = 0
-      }
-      batch.push(block)
-      characters += block.english.length
-    }
-    if (batch.length) batches.push(batch)
-
-    for (const entries of batches) {
       try {
-        for (const block of entries) {
-          this.database.setPaperBlockTranslation({ sourceId, index: block.index, status: 'translating', error: null })
-        }
+        this.database.setPaperBlockTranslation({ sourceId, index: block.index, status: 'translating', error: null })
         const translations = await this.ai.translateAcademicParagraphs(
-          entries.map((block) => ({ index: block.index, text: block.english }))
+          [{ index: block.index, text: block.english }]
         )
-        for (const translation of translations) {
-          const original = entries.find((block) => block.index === translation.index)
-          const missingCitation = original && citationTokens(original.english)
-            .find((citation) => !translation.chinese.includes(citation))
-          if (missingCitation) {
-            throw new Error(`AI 改动了原文引用 ${missingCitation}，已拒绝写入并等待重试`)
-          }
-          this.database.setPaperBlockTranslation({
-            sourceId,
-            index: translation.index,
-            chinese: translation.chinese,
-            status: 'ready',
-            error: null
-          })
+        const translation = translations[0]
+        if (!translation || translation.index !== block.index) throw new Error('AI 没有返回当前论文段落')
+        const missingCitation = citationTokens(block.english)
+          .find((citation) => !translation.chinese.includes(citation))
+        if (missingCitation) {
+          throw new Error(`AI 改动了原文引用 ${missingCitation}，已拒绝写入并等待重试`)
         }
+        this.database.setPaperBlockTranslation({
+          sourceId,
+          index: block.index,
+          chinese: translation.chinese,
+          status: 'ready',
+          error: null
+        })
       } catch (error) {
         const message = errorMessage(error)
-        for (const block of entries) {
-          this.database.setPaperBlockTranslation({
-            sourceId,
-            index: block.index,
-            status: 'failed',
-            error: message
-          })
-        }
-        this.database.setPaperTranslationStatus(sourceId, 'failed', message)
+        this.database.setPaperBlockTranslation({
+          sourceId,
+          index: block.index,
+          status: 'failed',
+          error: message
+        })
+        this.database.setPaperTranslationStatus(sourceId, 'failed', `第 ${block.index + 1} 段翻译失败：${message}`)
         return
       }
     }
-    try {
-      const reading = this.database.getPaperReading(sourceId)
-      if (!reading) return
-      await generateTranslatedPaperPdf(reading, this.sources.sourceDirectory(sourceId))
-      this.database.setPaperTranslationStatus(sourceId, 'ready')
-    } catch (error) {
-      this.database.setPaperTranslationStatus(sourceId, 'failed', `中文 PDF 生成失败：${errorMessage(error)}`)
-    }
+    this.database.setPaperTranslationStatus(sourceId, 'ready')
   }
 
   translatedPdfPath(sourceId: string): string | null {

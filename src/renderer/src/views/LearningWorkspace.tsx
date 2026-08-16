@@ -33,6 +33,7 @@ import type {
   ChatMessage,
   KnowledgeCard,
   KnowledgeCardDraft,
+  PaperLayoutPage,
   PaperReadingData,
   PaperReadingBlock,
   Source,
@@ -88,52 +89,116 @@ const paperTranslationHtml = (value: string): string => {
   return html + escapePaperText(value.slice(cursor))
 }
 
-function TranslatedPaperBlockView({
-  block,
-  pageWidth,
-  pageHeight
-}: {
-  block: PaperReadingBlock
-  pageWidth: number
-  pageHeight: number
-}) {
-  const ref = useRef<HTMLDivElement>(null)
-  useLayoutEffect(() => {
-    const element = ref.current
-    if (!element) return
-    const fit = (): void => {
-      const page = element.offsetParent as HTMLElement | null
-      if (!page) return
-      const scale = page.clientWidth / pageWidth
-      const initial = block.fontSize * scale
-      let size = initial
-      element.style.fontSize = `${size}px`
-      while ((element.scrollHeight > element.clientHeight + 1 || element.scrollWidth > element.clientWidth + 1) && size > initial * 0.68) {
-        size -= 0.18
-        element.style.fontSize = `${size}px`
-      }
+interface PaperVisualSlice {
+  label: string
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+interface StructuredPaperItem {
+  kind: 'heading' | 'paragraph' | 'visual'
+  order: number
+  key: string
+  heading?: string
+  block?: PaperReadingBlock & { chineseHtml: string }
+  visual?: PaperVisualSlice
+}
+
+interface StructuredPaperPage {
+  page: PaperLayoutPage
+  items: StructuredPaperItem[]
+}
+
+const normalizePaperSearchText = (value: string): string => value
+  .replace(/-\s+/g, '')
+  .toLocaleLowerCase()
+  .replace(/[^\p{L}\p{N}]+/gu, ' ')
+  .replace(/\s+/g, ' ')
+  .trim()
+
+const paperHeading = (value: string): boolean => {
+  const text = value.replace(/\s+/g, ' ').trim()
+  if (!text || text.length > 110) return false
+  return /^(?:abstract|introduction|background|related work|method(?:ology)?|approach|experiments?|results?|discussion|conclusion|limitations?|acknowledg(?:e)?ments?|references|appendix|supplementary material)$/i.test(text) ||
+    /^\d+(?:\.\d+)*\.?\s+[A-Z][^.!?]{0,90}$/u.test(text)
+}
+
+const paperPageTexts = (content: string): Map<number, string> => {
+  const pages = new Map<number, string>()
+  for (const match of content.matchAll(/\[Page\s+(\d+)\]\s*\n([\s\S]*?)(?=\n\s*\n\[Page\s+\d+\]|$)/g)) {
+    pages.set(Number(match[1]), match[2]?.trim() ?? '')
+  }
+  return pages
+}
+
+const paperVisualLabels = (pageText: string): string[] => pageText
+  .split(/\n+/)
+  .map((line) => line.replace(/\s+/g, ' ').trim())
+  .filter((line) => /^(?:figure|fig\.|table|algorithm)\s*\d+[.:]?\s+/i.test(line))
+  .map((line) => line.slice(0, 220))
+
+const inferPaperVisualSlices = (
+  page: PaperLayoutPage,
+  blocks: PaperReadingBlock[],
+  labels: string[]
+): PaperVisualSlice[] => {
+  if (!labels.length) return []
+  const top = page.height * 0.065
+  const bottom = page.height * 0.93
+  const intervals = blocks
+    .map((block) => ({ start: Math.max(top, block.y - 5), end: Math.min(bottom, block.y + block.height + 5) }))
+    .filter((entry) => entry.end > entry.start)
+    .sort((left, right) => left.start - right.start)
+  const merged: Array<{ start: number; end: number }> = []
+  for (const interval of intervals) {
+    const previous = merged.at(-1)
+    if (previous && interval.start <= previous.end + 5) previous.end = Math.max(previous.end, interval.end)
+    else merged.push({ ...interval })
+  }
+  const gaps: Array<{ start: number; end: number; score: number }> = []
+  let cursor = top
+  for (const interval of merged) {
+    if (interval.start - cursor >= page.height * 0.075) {
+      gaps.push({ start: cursor, end: interval.start, score: interval.start - cursor })
     }
-    fit()
-    const observer = new ResizeObserver(fit)
-    if (element.offsetParent) observer.observe(element.offsetParent)
-    return () => observer.disconnect()
-  }, [block, pageWidth])
-  const lineRatio = Math.max(1.05, Math.min(1.55, block.lineHeight / Math.max(1, block.fontSize)))
+    cursor = Math.max(cursor, interval.end)
+  }
+  if (bottom - cursor >= page.height * 0.075) gaps.push({ start: cursor, end: bottom, score: bottom - cursor })
+  const selected = gaps
+    .sort((left, right) => right.score - left.score)
+    .slice(0, labels.length)
+    .sort((left, right) => left.start - right.start)
+  if (!selected.length) {
+    return [{ label: labels[0], x: 0, y: 0, width: page.width, height: page.height }]
+  }
+  return selected.map((gap, index) => ({
+    label: labels[index] ?? `原论文第 ${page.pageNumber} 页图表`,
+    x: page.width * 0.045,
+    y: Math.max(0, gap.start - 8),
+    width: page.width * 0.91,
+    height: Math.min(page.height - gap.start, gap.end - gap.start + 16)
+  }))
+}
+
+function PaperVisualFigure({ sourceId, page, visual }: { sourceId: string; page: PaperLayoutPage; visual: PaperVisualSlice }) {
+  const asset = page.imageAsset.split('/').map(encodeURIComponent).join('/')
   return (
-    <div
-      ref={ref}
-      className="translated-paper-block"
-      style={{
-        left: `${(block.x / pageWidth) * 100}%`,
-        top: `${(block.y / pageHeight) * 100}%`,
-        width: `${(block.width / pageWidth) * 100}%`,
-        height: `${(block.height / pageHeight) * 100}%`,
-        lineHeight: lineRatio,
-        color: block.textColor,
-        backgroundColor: block.backgroundColor
-      }}
-      dangerouslySetInnerHTML={{ __html: paperTranslationHtml(block.chinese ?? '') }}
-    />
+    <figure className="paper-visual-figure">
+      <div className="paper-visual-crop" style={{ aspectRatio: `${visual.width} / ${visual.height}` }}>
+        <img
+          src={`zhiji-asset://source/${sourceId}/${asset}`}
+          alt={visual.label}
+          style={{
+            width: `${(page.width / visual.width) * 100}%`,
+            left: `${(-visual.x / visual.width) * 100}%`,
+            top: `${(-visual.y / visual.height) * 100}%`
+          }}
+        />
+      </div>
+      <figcaption>{visual.label}</figcaption>
+    </figure>
   )
 }
 
@@ -433,17 +498,6 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     )
   }, [source])
 
-  const paperBlocksByPage = useMemo(() => {
-    const grouped = new Map<number, PaperReadingBlock[]>()
-    for (const block of paperReading?.blocks ?? []) {
-      if (block.status !== 'ready' || !block.chinese) continue
-      const entries = grouped.get(block.pageNumber) ?? []
-      entries.push(block)
-      grouped.set(block.pageNumber, entries)
-    }
-    return grouped
-  }, [paperReading])
-
   const originalPaperBlocksByPage = useMemo(() => {
     const grouped = new Map<number, PaperReadingBlock[]>()
     for (const block of paperReading?.blocks ?? []) {
@@ -453,6 +507,46 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     }
     return grouped
   }, [paperReading])
+
+  const structuredPaperPages = useMemo((): StructuredPaperPage[] => {
+    if (!source || !paperReading) return []
+    const pageTexts = paperPageTexts(source.content)
+    const terms = source.relatedCards.map((card) => ({ id: card.id, title: card.title, aliases: card.aliases }))
+    return paperReading.pages.map((page) => {
+      const pageText = pageTexts.get(page.pageNumber) ?? ''
+      const normalizedPage = normalizePaperSearchText(pageText)
+      const blocks = paperReading.blocks.filter((block) => block.pageNumber === page.pageNumber)
+      const items: StructuredPaperItem[] = []
+      pageText.split(/\n+/).map((line) => line.trim()).filter(paperHeading).forEach((heading, index) => {
+        const order = normalizedPage.indexOf(normalizePaperSearchText(heading))
+        items.push({ kind: 'heading', key: `heading-${page.pageNumber}-${index}`, heading, order: order >= 0 ? order : index })
+      })
+      for (const block of blocks) {
+        const needle = normalizePaperSearchText(block.english).slice(0, 64)
+        const found = needle ? normalizedPage.indexOf(needle) : -1
+        const translated = block.chinese
+          ? highlightKnowledgeTerms(`<p>${paperTranslationHtml(block.chinese)}</p>`, terms)
+          : ''
+        items.push({
+          kind: 'paragraph',
+          key: `paragraph-${block.index}`,
+          order: found >= 0 ? found : 10_000 + block.index,
+          block: { ...block, chineseHtml: translated }
+        })
+      }
+      const labels = paperVisualLabels(pageText)
+      inferPaperVisualSlices(page, blocks, labels).forEach((visual, index) => {
+        const found = normalizedPage.indexOf(normalizePaperSearchText(visual.label).slice(0, 64))
+        items.push({
+          kind: 'visual',
+          key: `visual-${page.pageNumber}-${index}`,
+          order: found >= 0 ? found : 20_000 + index,
+          visual
+        })
+      })
+      return { page, items: items.sort((left, right) => left.order - right.order) }
+    })
+  }, [paperReading, source])
 
   useEffect(() => {
     if (!initialQuote || viewMode !== 'reader' || !readerRef.current || !readerHtml) return
@@ -795,32 +889,9 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
               <div className="browser-underlay"><ExternalLink size={20} /><p>原网页正在独立安全容器中显示</p></div>
             </div>
           ) : source.platform === 'paper' ? (
-            <div ref={readerRef} className="translated-paper-scroll page-scroll">
-              {paperReading ? (
-                <>
-                  {viewMode === 'chinese' && paperReading.translationStatus !== 'ready' ? (
-                    <div className={`paper-translation-banner compact-layout ${paperReading.translationStatus}`}>
-                      <span className="paper-translation-symbol"><Languages size={17} /></span>
-                      <span>
-                        <strong>
-                          {paperReading.translationStatus === 'failed'
-                            ? '中文 PDF 生成中断'
-                            : paperReading.translationStatus === 'waiting-ai'
-                              ? '等待连接 AI'
-                              : '正在保持原版式生成中文 PDF'}
-                        </strong>
-                        <small>
-                          已完成 {paperReading.completedBlocks}/{paperReading.totalBlocks} 个正文段落 · {paperProgress}%
-                          {paperReading.translationError ? ` · ${paperReading.translationError}` : ' · 标题、章节名、图表、公式和引用保持原文'}
-                        </small>
-                      </span>
-                      {['failed', 'waiting-ai'].includes(paperReading.translationStatus) ? (
-                        <button className="button ghost compact" onClick={() => void retryPaperTranslation()}>
-                          <RotateCcw size={14} /> 继续生成
-                        </button>
-                      ) : null}
-                    </div>
-                  ) : null}
+            viewMode === 'original' ? (
+              <div ref={readerRef} className="translated-paper-scroll page-scroll">
+                {paperReading ? (
                   <div className="translated-paper-pages">
                     {paperReading.pages.map((page) => (
                       <section
@@ -833,31 +904,96 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
                           src={`zhiji-asset://source/${source.id}/${page.imageAsset.split('/').map(encodeURIComponent).join('/')}`}
                           alt=""
                         />
-                        {viewMode === 'chinese'
-                          ? (paperBlocksByPage.get(page.pageNumber) ?? []).map((block) => (
-                              <TranslatedPaperBlockView
-                                key={block.index}
-                                block={block}
-                                pageWidth={page.width}
-                                pageHeight={page.height}
-                              />
-                            ))
-                          : (originalPaperBlocksByPage.get(page.pageNumber) ?? []).map((block) => (
-                              <OriginalPaperBlockView
-                                key={block.index}
-                                block={block}
-                                pageWidth={page.width}
-                                pageHeight={page.height}
-                              />
-                            ))}
+                        {(originalPaperBlocksByPage.get(page.pageNumber) ?? []).map((block) => (
+                          <OriginalPaperBlockView
+                            key={block.index}
+                            block={block}
+                            pageWidth={page.width}
+                            pageHeight={page.height}
+                          />
+                        ))}
                       </section>
                     ))}
                   </div>
-                </>
-              ) : (
-                <div className="center-empty reader-empty"><LoaderCircle className="spin" size={24} /><p>正在识别原 PDF 版面…</p></div>
-              )}
-            </div>
+                ) : (
+                  <div className="center-empty reader-empty"><LoaderCircle className="spin" size={24} /><p>正在识别原 PDF 版面…</p></div>
+                )}
+              </div>
+            ) : (
+              <div
+                ref={readerRef}
+                className="paper-structured-reader page-scroll"
+                onClick={(event) => {
+                  const target = (event.target as HTMLElement).closest<HTMLElement>('[data-card-id]')
+                  if (target?.dataset.cardId) void openRelatedCard(target.dataset.cardId)
+                }}
+              >
+                {paperReading ? (
+                  <article className="paper-structured-document">
+                    <header className="paper-structured-header">
+                      <p>学术论文{paperReading.venue ? ` · ${paperReading.venue}` : ''}{paperReading.year ? ` · ${paperReading.year}` : ''}</p>
+                      <h1>{paperReading.title}</h1>
+                      <span>{paperReading.authors.join(' · ')}</span>
+                    </header>
+                    {paperReading.translationStatus !== 'ready' ? (
+                      <div className={`paper-translation-banner structured ${paperReading.translationStatus}`}>
+                        <span className="paper-translation-symbol"><Languages size={17} /></span>
+                        <span>
+                          <strong>
+                            {paperReading.translationStatus === 'failed'
+                              ? '逐段翻译已暂停'
+                              : paperReading.translationStatus === 'waiting-ai'
+                                ? '等待连接 AI'
+                                : '正在逐段生成学术译文'}
+                          </strong>
+                          <small>
+                            已完成 {paperReading.completedBlocks}/{paperReading.totalBlocks} 段 · {paperProgress}%
+                            {paperReading.translationError ? ` · ${paperReading.translationError}` : ' · 每完成一段都会立即保存到本地'}
+                          </small>
+                        </span>
+                        {['failed', 'waiting-ai'].includes(paperReading.translationStatus) ? (
+                          <button className="button ghost compact" onClick={() => void retryPaperTranslation()}>
+                            <RotateCcw size={14} /> 继续翻译
+                          </button>
+                        ) : null}
+                      </div>
+                    ) : null}
+                    <div className="paper-structured-pages">
+                      {structuredPaperPages.map(({ page, items }) => (
+                        <section key={page.pageNumber} className="paper-structured-page" aria-label={`中文译文第 ${page.pageNumber} 页`}>
+                          <span className="paper-structured-page-label">PAGE {page.pageNumber}</span>
+                          {items.map((item) => {
+                            if (item.kind === 'heading' && item.heading) return <h2 key={item.key}>{item.heading}</h2>
+                            if (item.kind === 'visual' && item.visual) {
+                              return <PaperVisualFigure key={item.key} sourceId={source.id} page={page} visual={item.visual} />
+                            }
+                            const block = item.block
+                            if (!block) return null
+                            return (
+                              <section key={item.key} className={`paper-translated-paragraph ${block.status}`} data-page={block.pageNumber}>
+                                {block.chineseHtml ? (
+                                  <div dangerouslySetInnerHTML={{ __html: block.chineseHtml }} />
+                                ) : (
+                                  <div className="paper-translation-placeholder">
+                                    {block.status === 'failed'
+                                      ? `第 ${block.index + 1} 段暂未译出，请在上方继续翻译。`
+                                      : block.status === 'translating'
+                                        ? <><LoaderCircle className="spin" size={15} /> 正在翻译第 {block.index + 1} 段…</>
+                                        : `第 ${block.index + 1} 段等待翻译…`}
+                                  </div>
+                                )}
+                              </section>
+                            )
+                          })}
+                        </section>
+                      ))}
+                    </div>
+                  </article>
+                ) : (
+                  <div className="center-empty reader-empty"><LoaderCircle className="spin" size={24} /><p>正在整理论文段落…</p></div>
+                )}
+              </div>
+            )
           ) : (
             <div
               ref={readerRef}

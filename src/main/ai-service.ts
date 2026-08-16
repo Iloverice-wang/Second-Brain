@@ -528,7 +528,12 @@ ${sourceContent}`
   private client(): OpenAI {
     const key = this.keyStore.get()
     if (!key) throw new Error('尚未配置 API Key，请先在设置中连接 DeepSeek 或其他兼容服务')
-    return new OpenAI({ apiKey: key, baseURL: this.configuredBaseUrl() })
+    return new OpenAI({
+      apiKey: key,
+      baseURL: this.configuredBaseUrl(),
+      timeout: 90_000,
+      maxRetries: 1
+    })
   }
 
   private configuredBaseUrl(): string {

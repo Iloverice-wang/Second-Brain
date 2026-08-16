@@ -6,7 +6,16 @@ import { ZhijiDatabase } from '../../src/main/database'
 
 const makeTextPdf = (text: string): Buffer => {
   const escaped = text.replaceAll('\\', '\\\\').replaceAll('(', '\\(').replaceAll(')', '\\)')
-  const stream = `BT /F1 10 Tf 72 720 Td (${escaped}) Tj ET`
+  const stream = [
+    'BT /F1 9 Tf 72 720 Td (Table 1. Comparison of dynamic exit-layer strategies.) Tj ET',
+    '72 702 m 540 702 l S',
+    'BT /F1 9 Tf 90 684 Td (Method) Tj ET',
+    'BT /F1 9 Tf 300 684 Td (Context-aware) Tj ET',
+    'BT /F1 9 Tf 90 666 Td (DEL) Tj ET',
+    'BT /F1 9 Tf 300 666 Td (Yes) Tj ET',
+    '72 652 m 540 652 l S',
+    `BT /F1 10 Tf 72 600 Td (${escaped}) Tj ET`
+  ].join('\n')
   const objects = [
     '<< /Type /Catalog /Pages 2 0 R >>',
     '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
@@ -243,7 +252,7 @@ test('offers whole-source knowledge candidates before completing a read', async 
   }
 })
 
-test('searches, downloads, and reads an open paper as English and layout-preserving Chinese PDFs', async () => {
+test('searches, downloads, and reads an open paper as a clean English PDF and structured Chinese translation', async () => {
   const dataDirectory = join(process.cwd(), 'test-results', 'electron-paper-data')
   rmSync(dataDirectory, { recursive: true, force: true })
   mkdirSync(dataDirectory, { recursive: true })
@@ -341,10 +350,12 @@ test('searches, downloads, and reads an open paper as English and layout-preserv
     expect(reading?.translationStatus).toBe('ready')
     expect(reading?.completedBlocks).toBe(reading?.totalBlocks)
     expect(reading?.pages).toHaveLength(1)
-    expect(reading?.translatedPdfReady).toBe(true)
 
     await page.getByRole('button', { name: '中文', exact: true }).click()
-    await expect(page.locator('.translated-paper-block')).toContainText('DEL 会为自投机解码动态选择退出层与推测长度。')
+    await expect(page.locator('.paper-translated-paragraph')).toContainText('DEL 会为自投机解码动态选择退出层与推测长度。')
+    await expect(page.locator('.paper-visual-figure')).toHaveCount(1)
+    await expect.poll(async () => page.locator('.paper-visual-figure img').evaluate((image) => (image as HTMLImageElement).naturalWidth)).toBeGreaterThan(0)
+    await expect(page.locator('.translated-paper-page')).toHaveCount(0)
     await expect.poll(async () => page.evaluate(() => window.zhiji.browserState())).toMatchObject({ visible: false })
     await page.getByRole('button', { name: '英文', exact: true }).click()
     await expect(page.locator('.original-paper-text-block')).toContainText('DEL dynamically selects the exit layer')
