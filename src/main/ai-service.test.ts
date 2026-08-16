@@ -47,12 +47,26 @@ describe('AiService OpenAI-compatible integration', () => {
         response.end('data: [DONE]\n\n')
       } else {
         const serialized = JSON.stringify(body)
-        const content = serialized.includes('候选知识卡')
-          ? JSON.stringify({ suggestedTitle: 'CUDA Graph：降低推理调度开销', cards: [
-              { title: 'CUDA Graph', aliases: ['CUDA 图'], body: '记录并复用 GPU 操作图，降低重复提交开销。', relationTitles: ['Kernel Launch'], sourceQuote: 'CUDA Graph 会记录一组 GPU 操作。', confidence: 0.94 },
-              { title: 'Kernel Launch 开销', aliases: [], body: '逐个发射 Kernel 会带来固定调度开销。', relationTitles: ['CUDA Graph'], sourceQuote: '降低重复提交开销', confidence: 0.88 }
-            ] })
-          : JSON.stringify({ title: 'CUDA Graph', aliases: ['CUDA 图'], body: '记录并复用 GPU 操作图，降低重复提交开销。', relationTitles: ['Kernel Launch'], confidence: 0.96 })
+        const messages = Array.isArray(body.messages) ? body.messages as Array<{ role?: string; content?: string }> : []
+        const systemContent = messages.find((message) => message.role === 'system')?.content ?? ''
+        const userContent = messages.find((message) => message.role === 'user')?.content ?? ''
+        let content: string
+        if (systemContent.includes('专业学术译者')) {
+          const payload = JSON.parse(userContent) as { paragraphs: Array<{ index: number; text: string }> }
+          content = JSON.stringify({
+            translations: payload.paragraphs.map((paragraph) => ({
+              index: paragraph.index,
+              chinese: `DEL ${paragraph.text.match(/ZHIJI_CITATION_\d+/g)?.join(' 与 ') ?? ''} 提出了动态退出策略。`
+            }))
+          })
+        } else if (serialized.includes('候选知识卡')) {
+          content = JSON.stringify({ suggestedTitle: 'CUDA Graph：降低推理调度开销', cards: [
+            { title: 'CUDA Graph', aliases: ['CUDA 图'], body: '记录并复用 GPU 操作图，降低重复提交开销。', relationTitles: ['Kernel Launch'], sourceQuote: 'CUDA Graph 会记录一组 GPU 操作。', confidence: 0.94 },
+            { title: 'Kernel Launch 开销', aliases: [], body: '逐个发射 Kernel 会带来固定调度开销。', relationTitles: ['CUDA Graph'], sourceQuote: '降低重复提交开销', confidence: 0.88 }
+          ] })
+        } else {
+          content = JSON.stringify({ title: 'CUDA Graph', aliases: ['CUDA 图'], body: '记录并复用 GPU 操作图，降低重复提交开销。', relationTitles: ['Kernel Launch'], confidence: 0.96 })
+        }
         response.writeHead(200, { 'content-type': 'application/json' })
         response.end(JSON.stringify({
           id: 'chat-2',
@@ -116,5 +130,17 @@ describe('AiService OpenAI-compatible integration', () => {
     expect(sourceDrafts).toMatchObject({ status: 'ready', suggestedTitle: 'CUDA Graph：降低推理调度开销' })
     expect(sourceDrafts.drafts[0]).toMatchObject({ title: 'CUDA Graph', sourceId: source.id })
     expect(sourceDrafts.drafts[0].anchor?.quote).toContain('CUDA Graph')
+
+    const translation = await ai.translateAcademicParagraphs([{
+      index: 6,
+      text: 'DEL (Zarch et al., 2025) improves decoding over prior work [12].'
+    }])
+    expect(translation).toEqual([{
+      index: 6,
+      chinese: 'DEL (Zarch et al., 2025) 与 [12] 提出了动态退出策略。'
+    }])
+    const translationRequest = requests.at(-1)
+    expect(JSON.stringify(translationRequest)).not.toContain('(Zarch et al., 2025)')
+    expect(JSON.stringify(translationRequest)).toContain('ZHIJI_CITATION_0000')
   })
 })

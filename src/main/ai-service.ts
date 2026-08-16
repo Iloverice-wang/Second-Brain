@@ -28,6 +28,43 @@ interface SourceDraftPayload {
 const clamp = (value: number, minimum: number, maximum: number): number =>
   Math.min(maximum, Math.max(minimum, value))
 
+const academicCitationPattern = /\[(?:\d+[a-z]?(?:\s*[,;–—-]\s*\d+[a-z]?)+|\d+[a-z]?)\]|\((?:[^()]|\([^()]*\)){0,90}\b(?:19|20)\d{2}[a-z]?(?:[^()]|\([^()]*\)){0,40}\)|https?:\/\/\S+|doi:\s*\S+/giu
+
+interface ProtectedAcademicText {
+  text: string
+  citations: Array<{ marker: string; original: string }>
+}
+
+const protectAcademicCitations = (value: string): ProtectedAcademicText => {
+  const citations: ProtectedAcademicText['citations'] = []
+  const text = value.replace(academicCitationPattern, (original) => {
+    const marker = `ZHIJI_CITATION_${String(citations.length).padStart(4, '0')}`
+    citations.push({ marker, original })
+    return marker
+  })
+  return { text, citations }
+}
+
+const restoreAcademicCitations = (
+  value: string,
+  citations: ProtectedAcademicText['citations']
+): string => {
+  let restored = value
+  for (const citation of citations) {
+    if (restored.includes(citation.original)) continue
+    const flexibleMarker = citation.marker
+      .split('_')
+      .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+      .join('[\\s_-]*')
+    const markerPattern = new RegExp(flexibleMarker, 'giu')
+    if (!markerPattern.test(restored)) {
+      throw new Error(`AI 没有保留引用占位符 ${citation.marker}`)
+    }
+    restored = restored.replace(markerPattern, citation.original)
+  }
+  return restored
+}
+
 export class ApiKeyStore {
   private readonly path: string
 
@@ -230,6 +267,13 @@ ${memoryContext}`
     paragraphs: Array<{ index: number; text: string }>
   ): Promise<Array<{ index: number; chinese: string }>> {
     if (!paragraphs.length) return []
+    const protectedByIndex = new Map(
+      paragraphs.map((paragraph) => [paragraph.index, protectAcademicCitations(paragraph.text)])
+    )
+    const protectedParagraphs = paragraphs.map((paragraph) => ({
+      index: paragraph.index,
+      text: protectedByIndex.get(paragraph.index)?.text ?? paragraph.text
+    }))
     const completion = await this.client().chat.completions.create({
       model: this.getSettings().model,
       response_format: { type: 'json_object' },
@@ -242,13 +286,14 @@ ${memoryContext}`
 1. 不总结、不省略、不扩写，不改变论断强弱、条件、因果关系或实验结论。
 2. 使用学术界通行的专业术语并在所有段落中保持术语一致；模型名、算法名、数据集名、缩写、变量、公式、代码和单位保留原文。
 3. 文中引用必须逐字保留，包括方括号编号、作者—年份引用、URL、DOI、图表编号和章节编号；不得翻译作者名或改变引用顺序。
-4. 不添加“译文”“注”等说明，不添加 Markdown，不重复英文原文。
-5. 每个输入 index 必须恰好返回一次，不能合并或拆分段落。
+4. ZHIJI_CITATION_0000 这类大写占位符代表由程序保护的原文引用，必须原样保留，不得翻译、删除、改写或调序。
+5. 不添加“译文”“注”等说明，不添加 Markdown，不重复英文原文。
+6. 每个输入 index 必须恰好返回一次，不能合并或拆分段落。
 
 只输出以下 JSON：
 {"translations":[{"index":0,"chinese":"对应的中文正文"}]}`
         },
-        { role: 'user', content: JSON.stringify({ paragraphs }) }
+        { role: 'user', content: JSON.stringify({ paragraphs: protectedParagraphs }) }
       ]
     })
     const content = completion.choices[0]?.message?.content?.trim()
@@ -264,7 +309,12 @@ ${memoryContext}`
       if (!value || typeof value !== 'object') return []
       const entry = value as { index?: unknown; chinese?: unknown }
       if (!Number.isInteger(entry.index) || typeof entry.chinese !== 'string' || !entry.chinese.trim()) return []
-      return [{ index: Number(entry.index), chinese: entry.chinese.trim() }]
+      const index = Number(entry.index)
+      const protectedParagraph = protectedByIndex.get(index)
+      const chinese = protectedParagraph
+        ? restoreAcademicCitations(entry.chinese.trim(), protectedParagraph.citations)
+        : entry.chinese.trim()
+      return [{ index, chinese }]
     })
     const expected = new Set(paragraphs.map((paragraph) => paragraph.index))
     if (translations.length !== expected.size || translations.some((entry) => !expected.has(entry.index))) {
