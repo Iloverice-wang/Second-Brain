@@ -30,7 +30,9 @@ const defaultSettings: AiSettings = {
 
 export function SettingsView({ notify }: Props) {
   const [settings, setSettings] = useState<AiSettings>(defaultSettings)
+  const [settingsLoaded, setSettingsLoaded] = useState(false)
   const [apiKey, setApiKey] = useState('')
+  const [editingApiKey, setEditingApiKey] = useState(false)
   const [busy, setBusy] = useState<'save' | 'test' | 'export' | 'import' | null>(null)
   const [testMessage, setTestMessage] = useState<string | null>(null)
   const [weixin, setWeixin] = useState<WeixinStatus | null>(null)
@@ -38,7 +40,12 @@ export function SettingsView({ notify }: Props) {
   const [weixinBusy, setWeixinBusy] = useState(false)
 
   useEffect(() => {
-    void window.zhiji.getSettings().then(setSettings).catch((error) => notify(errorMessage(error), 'error'))
+    void window.zhiji.getSettings()
+      .then((next) => {
+        setSettings(next)
+        setSettingsLoaded(true)
+      })
+      .catch((error) => notify(errorMessage(error), 'error'))
     void window.zhiji.getWeixinStatus().then(setWeixin).catch((error) => notify(errorMessage(error), 'error'))
   }, [notify])
 
@@ -76,16 +83,18 @@ export function SettingsView({ notify }: Props) {
   const save = async (): Promise<void> => {
     setBusy('save')
     try {
+      const replacingApiKey = Boolean(apiKey.trim())
       const next = await window.zhiji.saveSettings({
         baseUrl: settings.baseUrl,
         model: settings.model,
-        apiKey: apiKey || undefined,
+        apiKey: replacingApiKey ? apiKey : undefined,
         reviewDailyTarget: settings.reviewDailyTarget,
         relatedKnowledgeLimit: settings.relatedKnowledgeLimit
       })
       setSettings(next)
       setApiKey('')
-      notify('设置已保存，API Key 已进入 macOS 钥匙串', 'success')
+      setEditingApiKey(false)
+      notify(replacingApiKey ? '设置已保存，新的 API Key 已进入 macOS 钥匙串' : '设置已保存，继续使用现有 API Key', 'success')
     } catch (error) {
       notify(errorMessage(error), 'error')
     } finally {
@@ -107,6 +116,7 @@ export function SettingsView({ notify }: Props) {
         })
         setSettings(next)
         setApiKey('')
+        setEditingApiKey(false)
       }
       const result = await window.zhiji.testAiConnection()
       setTestMessage(result.message)
@@ -189,7 +199,16 @@ export function SettingsView({ notify }: Props) {
         <div className="settings-form">
           <label className="field"><span>接口地址</span><input value={settings.baseUrl} onChange={(event) => setSettings({ ...settings, baseUrl: event.target.value })} /></label>
           <label className="field"><span>模型名称</span><input value={settings.model} onChange={(event) => setSettings({ ...settings, model: event.target.value })} placeholder="deepseek-v4-flash" /></label>
-          <label className="field"><span>API Key {settings.hasApiKey ? <em>已保存</em> : null}</span><input type="password" value={apiKey} onChange={(event) => setApiKey(event.target.value)} placeholder={settings.hasApiKey ? '留空表示不更换' : '输入 API Key'} /></label>
+          {!settingsLoaded ? (
+            <div className="api-key-saved"><span>正在读取 API Key 状态…</span></div>
+          ) : settings.hasApiKey && !editingApiKey ? (
+            <div className="api-key-saved">
+              <div><span>API Key <em>已保存</em></span><strong>••••••••••••••••</strong><small>保存在 macOS 钥匙串中，保存其他设置时不会重复写入。</small></div>
+              <button type="button" className="button ghost" onClick={() => setEditingApiKey(true)}>更换 API Key</button>
+            </div>
+          ) : (
+            <label className="field"><span>API Key {settings.hasApiKey ? <em>输入新 Key</em> : null}</span><input type="password" name="zhiji-api-key-replacement" autoComplete="new-password" data-1p-ignore="true" data-lpignore="true" spellCheck={false} value={apiKey} onChange={(event) => setApiKey(event.target.value)} placeholder="输入 API Key" />{settings.hasApiKey ? <button type="button" className="api-key-cancel" onClick={() => { setApiKey(''); setEditingApiKey(false) }}>取消更换，沿用现有 Key</button> : null}</label>
+          )}
           <div className="settings-actions">
             <button className="button ghost" onClick={() => void test()} disabled={busy !== null}>{busy === 'test' ? <LoaderCircle className="spin" size={16} /> : <ShieldCheck size={16} />} 测试连接</button>
             <button className="button primary" onClick={() => void save()} disabled={busy !== null}>{busy === 'save' ? <LoaderCircle className="spin" size={16} /> : <Save size={16} />} 保存设置</button>

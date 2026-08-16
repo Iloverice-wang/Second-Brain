@@ -54,7 +54,10 @@ export class ApiKeyStore {
   set(apiKey: string): void {
     const trimmed = apiKey.trim()
     if (!trimmed) return
-    if (!safeStorage.isEncryptionAvailable()) throw new Error('macOS 钥匙串当前不可用')
+    if (this.get() === trimmed) return
+    if (!safeStorage.isEncryptionAvailable()) {
+      throw new Error('macOS 钥匙串暂时不可用，已有 API Key 未被修改。请解锁“登录”钥匙串后再更换 Key')
+    }
     const encrypted = safeStorage.encryptString(trimmed)
     writeFileSync(this.path, JSON.stringify({ apiKey: encrypted.toString('base64') }), {
       encoding: 'utf8',

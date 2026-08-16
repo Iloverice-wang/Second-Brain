@@ -3036,6 +3036,64 @@ kbd {
   gap: 8px;
 }
 
+.api-key-saved {
+  display: flex;
+  min-height: 66px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  color: var(--ink-muted);
+  background: var(--surface-raised);
+  font-size: 10px;
+}
+
+.api-key-saved > div {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.api-key-saved span,
+.api-key-saved strong,
+.api-key-saved small {
+  display: block;
+}
+
+.api-key-saved em {
+  margin-left: 6px;
+  color: var(--accent);
+  font-size: 9px;
+  font-style: normal;
+}
+
+.api-key-saved strong {
+  color: var(--ink-strong);
+  font-size: 11px;
+  letter-spacing: 1px;
+}
+
+.api-key-saved .button {
+  flex: none;
+}
+
+.api-key-cancel {
+  width: fit-content;
+  padding: 0;
+  border: 0;
+  color: var(--ink-muted);
+  background: transparent;
+  font-size: 9px;
+  cursor: pointer;
+}
+
+.api-key-cancel:hover {
+  color: var(--accent-hover);
+}
+
 .settings-feedback {
   color: var(--accent-hover);
 }

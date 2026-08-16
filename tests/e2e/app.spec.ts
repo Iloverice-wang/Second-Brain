@@ -143,6 +143,34 @@ test('shows phone deliveries in a quiet waiting inbox', async () => {
   }
 })
 
+test('keeps an existing API Key untouched when saving other settings', async () => {
+  const dataDirectory = join(process.cwd(), 'test-results', 'electron-settings-data')
+  rmSync(dataDirectory, { recursive: true, force: true })
+  mkdirSync(dataDirectory, { recursive: true })
+  const electronApp = await electron.launch({
+    args: ['.', `--user-data-dir=${dataDirectory}`],
+    env: { ...process.env, NODE_ENV: 'test', ZHIJI_AI_API_KEY: 'existing-test-key' }
+  })
+
+  try {
+    const page = await electronApp.firstWindow()
+    await page.getByRole('button', { name: '设置', exact: true }).click()
+    await expect(page.getByText('保存在 macOS 钥匙串中，保存其他设置时不会重复写入。')).toBeVisible()
+    await expect(page.locator('input[type="password"]')).toHaveCount(0)
+
+    await page.getByRole('button', { name: '保存设置' }).click()
+    await expect(page.getByText('设置已保存，继续使用现有 API Key')).toBeVisible()
+    await expect(page.locator('input[type="password"]')).toHaveCount(0)
+
+    await page.getByRole('button', { name: '更换 API Key' }).click()
+    await expect(page.locator('input[type="password"]')).toHaveAttribute('autocomplete', 'new-password')
+    await page.getByRole('button', { name: '取消更换，沿用现有 Key' }).click()
+    await expect(page.locator('input[type="password"]')).toHaveCount(0)
+  } finally {
+    await electronApp.close()
+  }
+})
+
 test('offers whole-source knowledge candidates before completing a read', async () => {
   const dataDirectory = join(process.cwd(), 'test-results', 'electron-organize-data')
   rmSync(dataDirectory, { recursive: true, force: true })
