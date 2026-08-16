@@ -226,7 +226,7 @@ export class PaperService {
     let batch: typeof pending = []
     let characters = 0
     for (const block of pending) {
-      if (batch.length && (batch.length >= 6 || characters + block.english.length > 8_000)) {
+      if (batch.length && (batch.length >= 3 || characters + block.english.length > 4_200)) {
         batches.push(batch)
         batch = []
         characters = 0
