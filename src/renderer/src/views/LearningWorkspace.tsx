@@ -41,7 +41,7 @@ import type {
   SourceDetail,
   SourceKnowledgeDrafts
 } from '../../../shared/types'
-import { formatKnowledgeBody, mergeKnowledgeBodies, parseKnowledgeBody } from '../../../shared/knowledge-body'
+import { mergeKnowledgeMarkdown, toKnowledgeMarkdown } from '../../../shared/knowledge-body'
 import { errorMessage, formatDate, highlightKnowledgeTerms, platformLabel } from '../utils'
 import { KnowledgeBodyView } from '../components/KnowledgeBodyView'
 
@@ -458,7 +458,7 @@ const canonicalDraftRelationTitles = (
 }
 
 const draftReady = (draft: KnowledgeCardDraft): boolean =>
-  Boolean(draft.title.trim() && parseKnowledgeBody(draft.body).gist.trim())
+  Boolean(draft.title.trim() && toKnowledgeMarkdown(draft.body).trim())
 
 const sanitizeDraft = (draft: KnowledgeCardDraft, cards: KnowledgeCardSummary[]): KnowledgeCardDraft => ({
   ...draft,
@@ -466,96 +466,50 @@ const sanitizeDraft = (draft: KnowledgeCardDraft, cards: KnowledgeCardSummary[])
   relationTitles: canonicalDraftRelationTitles(draft.relationTitles, cards, draft.suggestedExistingCardId)
 })
 
-interface KnowledgeBodyEditorProps {
+interface KnowledgeMarkdownEditorProps {
   body: string
   onChange: (body: string) => void
   compact?: boolean
 }
 
-function KnowledgeBodyEditor({ body, onChange, compact = false }: KnowledgeBodyEditorProps) {
-  const sections = parseKnowledgeBody(body)
-  const update = (next: Partial<Pick<typeof sections, 'gist' | 'mechanism' | 'boundary'>>): void => {
-    onChange(formatKnowledgeBody({ ...sections, ...next }))
-  }
+function KnowledgeMarkdownEditor({ body, onChange, compact = false }: KnowledgeMarkdownEditorProps) {
   return (
-    <div className={`memory-body-editor${compact ? ' compact' : ''}`}>
-      <div className="memory-editor-intro">
-        <strong>记忆正文</strong>
-        <span>先唤醒，再理解，最后记住边界</span>
-      </div>
-      <label className="memory-editor-section">
-        <span className="memory-time">10 秒</span>
-        <span className="memory-editor-copy"><strong>一句话抓住</strong><small>以后扫一眼就能想起它是什么</small></span>
-        <textarea
-          rows={compact ? 2 : 3}
-          value={sections.gist}
-          onChange={(event) => update({ gist: event.target.value })}
-          placeholder="用一句话说清这个知识点解决什么问题、核心是什么"
-        />
-      </label>
-      <label className="memory-editor-section">
-        <span className="memory-time">1 分钟</span>
-        <span className="memory-editor-copy"><strong>机制链</strong><small>每行一步，按因果或执行顺序排列</small></span>
-        <textarea
-          rows={compact ? 3 : 5}
-          value={sections.mechanism.join('\n')}
-          onChange={(event) => update({ mechanism: event.target.value.split('\n') })}
-          placeholder={'输入或触发条件\n关键处理过程\n最终结果'}
-        />
-      </label>
-      <label className="memory-editor-section">
-        <span className="memory-time">别用错</span>
-        <span className="memory-editor-copy"><strong>边界</strong><small>适用条件、反例或最容易混淆的地方</small></span>
-        <textarea
-          rows={compact ? 2 : 3}
-          value={sections.boundary}
-          onChange={(event) => update({ boundary: event.target.value })}
-          placeholder="它在什么条件下成立？它不等于什么？"
-        />
-      </label>
-    </div>
+    <label className={`field knowledge-markdown-editor${compact ? ' compact' : ''}`}>
+      <span>知识正文</span>
+      <textarea
+        rows={compact ? 7 : 12}
+        value={toKnowledgeMarkdown(body)}
+        onChange={(event) => onChange(event.target.value)}
+      />
+    </label>
   )
 }
 
-interface RelationPickerProps {
+interface AutomaticRelationsProps {
   titles: string[]
   cards: KnowledgeCardSummary[]
   excludedCardId?: string | null
-  onChange: (titles: string[]) => void
+  onOpenCard: (card: KnowledgeCard | string) => void
 }
 
-function RelationPicker({ titles, cards, excludedCardId, onChange }: RelationPickerProps) {
-  const selected = canonicalDraftRelationTitles(titles, cards, excludedCardId)
-  const available = cards.filter((card) => card.id !== excludedCardId && !selected.includes(card.title))
+function AutomaticRelations({ titles, cards, excludedCardId, onOpenCard }: AutomaticRelationsProps) {
+  const selectedTitles = canonicalDraftRelationTitles(titles, cards, excludedCardId)
+  const selected = selectedTitles.flatMap((title) => {
+    const card = cards.find((entry) => entry.title === title)
+    return card ? [card] : []
+  })
+  if (selected.length === 0) return null
   return (
-    <div className="relation-picker">
-      <div className="relation-picker-heading">
-        <span><strong>关联知识</strong><small>只能连接你已经拥有的知识卡</small></span>
-        <span>{selected.length} 个</span>
+    <section className="automatic-relations">
+      <h3>关联知识</h3>
+      <div className="relation-chips">
+        {selected.map((card) => (
+          <button key={card.id} type="button" onClick={() => onOpenCard(card.id)}>
+            {card.title}
+          </button>
+        ))}
       </div>
-      {selected.length > 0 ? (
-        <div className="relation-selection">
-          {selected.map((title) => (
-            <button key={title} type="button" onClick={() => onChange(selected.filter((item) => item !== title))}>
-              {title}<X size={12} />
-            </button>
-          ))}
-        </div>
-      ) : (
-        <p className="relation-empty">暂无关联。AI 不会再凭空创建知识名称。</p>
-      )}
-      <select
-        aria-label="从知识库添加关联"
-        value=""
-        disabled={available.length === 0}
-        onChange={(event) => {
-          if (event.target.value) onChange([...selected, event.target.value])
-        }}
-      >
-        <option value="">{cards.length === 0 ? '知识库暂无其他卡片' : available.length === 0 ? '没有更多可关联卡片' : '从知识库添加…'}</option>
-        {available.map((card) => <option key={card.id} value={card.title}>{card.title}</option>)}
-      </select>
-    </div>
+    </section>
   )
 }
 
@@ -1130,7 +1084,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
       if (next.suggestedExistingCardId) {
         const existing = await window.zhiji.getCard(next.suggestedExistingCardId)
         if (existing && !next.body.includes(existing.body)) {
-          next.body = mergeKnowledgeBodies(existing.body, next.body)
+          next.body = mergeKnowledgeMarkdown(existing.body, next.body)
         }
         setDraftDecision('supplement')
       } else {
@@ -1190,7 +1144,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
           if (entry.suggestedExistingCardId) {
             const existing = await window.zhiji.getCard(entry.suggestedExistingCardId)
             if (existing && !entry.body.includes(existing.body)) {
-              nextDraft = { ...entry, body: mergeKnowledgeBodies(existing.body, entry.body) }
+              nextDraft = { ...entry, body: mergeKnowledgeMarkdown(existing.body, entry.body) }
             }
           }
           return {
@@ -1595,18 +1549,17 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
                           </div>
                         )}
                         <label className="field"><span>知识点名称</span><input value={candidate.draft.title} onChange={(event) => setCompletionCandidates((current) => current.map((entry) => entry.id === candidate.id ? { ...entry, draft: { ...entry.draft, title: event.target.value } } : entry))} /></label>
-                        <KnowledgeBodyEditor
+                        <KnowledgeMarkdownEditor
                           compact
                           body={candidate.draft.body}
                           onChange={(body) => setCompletionCandidates((current) => current.map((entry) => entry.id === candidate.id ? { ...entry, draft: { ...entry.draft, body } } : entry))}
                         />
-                        <RelationPicker
+                        <AutomaticRelations
                           titles={candidate.draft.relationTitles}
                           cards={libraryCards}
                           excludedCardId={candidate.draft.suggestedExistingCardId}
-                          onChange={(relationTitles) => setCompletionCandidates((current) => current.map((entry) => entry.id === candidate.id ? { ...entry, draft: { ...entry.draft, relationTitles } } : entry))}
+                          onOpenCard={onOpenCard}
                         />
-                        {candidate.draft.anchor?.quote && <blockquote>{candidate.draft.anchor.quote}</blockquote>}
                       </div>
                     )}
                   </article>
@@ -1652,14 +1605,13 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
               <button className={draftDecision === 'supplement' ? 'is-active' : ''} disabled={!draft.suggestedExistingCardId} onClick={() => setDraftDecision('supplement')}>补充已有</button>
             </div>
             <label className="field"><span>知识点名称</span><input value={draft.title} onChange={(event) => setDraft({ ...draft, title: event.target.value })} /></label>
-            <KnowledgeBodyEditor body={draft.body} onChange={(body) => setDraft({ ...draft, body })} />
-            <RelationPicker
+            <KnowledgeMarkdownEditor body={draft.body} onChange={(body) => setDraft({ ...draft, body })} />
+            <AutomaticRelations
               titles={draft.relationTitles}
               cards={libraryCards}
               excludedCardId={draft.suggestedExistingCardId}
-              onChange={(relationTitles) => setDraft({ ...draft, relationTitles })}
+              onOpenCard={onOpenCard}
             />
-            <div className="draft-source-note"><FileDown size={15} /><span>将保留本篇来源、原文位置和保存时间。</span></div>
             <button className="button primary full" disabled={draftSaving || !draftReady(draft)} onClick={() => void saveDraft()}>
               {draftSaving ? <LoaderCircle className="spin" size={16} /> : <Save size={16} />}
               确认写入第二大脑

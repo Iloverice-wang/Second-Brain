@@ -1,6 +1,7 @@
 import { app, safeStorage } from 'electron'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { JSDOM } from 'jsdom'
 import OpenAI from 'openai'
 import type {
   AiSettings,
@@ -9,9 +10,11 @@ import type {
   KnowledgeCardDraft,
   KnowledgeCardSummary,
   SourceAnchor,
+  SourceDetail,
   SourceKnowledgeDrafts
 } from '../shared/types'
-import { formatKnowledgeBody, parseKnowledgeBody } from '../shared/knowledge-body'
+import { formatKnowledgeBody, toKnowledgeMarkdown } from '../shared/knowledge-body'
+import { knowledgeImageUrl } from '../shared/knowledge-media'
 import { ZhijiDatabase } from './database'
 
 interface DraftPayload {
@@ -32,7 +35,25 @@ interface SourceDraftPayload {
 const clamp = (value: number, minimum: number, maximum: number): number =>
   Math.min(maximum, Math.max(minimum, value))
 
-const knowledgeBodyFromPayload = (payload: Record<string, unknown>, fallback: string): string => {
+interface KnowledgeImageCandidate {
+  label: string
+  url: string
+}
+
+const sanitizeKnowledgeMarkdown = (body: string, imageCandidates: KnowledgeImageCandidate[]): string => {
+  const allowed = new Set(imageCandidates.map((candidate) => candidate.url))
+  return body.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+["'][^"']*["'])?\)/g, (markdown, _alt, url) =>
+    allowed.has(url) ? markdown : ''
+  ).replace(/\n{3,}/g, '\n\n').trim()
+}
+
+const knowledgeBodyFromPayload = (
+  payload: Record<string, unknown>,
+  fallback: string,
+  imageCandidates: KnowledgeImageCandidate[] = []
+): string => {
+  const markdownBody = typeof payload.body === 'string' && payload.body.trim() ? payload.body.trim() : ''
+  if (markdownBody) return sanitizeKnowledgeMarkdown(toKnowledgeMarkdown(markdownBody), imageCandidates)
   const gist = typeof payload.gist === 'string' ? payload.gist.trim() : ''
   const mechanism = Array.isArray(payload.mechanism)
     ? payload.mechanism
@@ -43,13 +64,26 @@ const knowledgeBodyFromPayload = (payload: Record<string, unknown>, fallback: st
     : []
   const boundary = typeof payload.boundary === 'string' ? payload.boundary.trim() : ''
   if (gist || mechanism.length || boundary) {
-    return formatKnowledgeBody({ gist: gist || fallback, mechanism, boundary })
+    return toKnowledgeMarkdown(formatKnowledgeBody({ gist: gist || fallback, mechanism, boundary }))
   }
-  const legacyBody = typeof payload.body === 'string' && payload.body.trim() ? payload.body.trim() : fallback
+  const legacyBody = fallback
   if (!legacyBody.trim()) return ''
-  const legacy = parseKnowledgeBody(legacyBody)
-  return formatKnowledgeBody(legacy)
+  return toKnowledgeMarkdown(legacyBody)
 }
+
+const paperPageTexts = (content: string): Map<number, string> => {
+  const pages = new Map<number, string>()
+  for (const match of content.matchAll(/\[Page\s+(\d+)\]\s*\n([\s\S]*?)(?=\n\s*\n\[Page\s+\d+\]|$)/g)) {
+    pages.set(Number(match[1]), match[2]?.trim() ?? '')
+  }
+  return pages
+}
+
+const paperVisualLabels = (pageText: string): string[] => pageText
+  .split(/\n+/)
+  .map((line) => line.replace(/\s+/g, ' ').trim())
+  .filter((line) => /^(?:figure|fig\.|table|algorithm)\s*\d+[.:]?\s+/i.test(line))
+  .map((line) => line.slice(0, 220))
 
 const canonicalRelationTitles = (
   value: unknown,
@@ -159,6 +193,78 @@ export class AiService {
 
   hasApiKey(): boolean {
     return this.keyStore.has()
+  }
+
+  private knowledgeImageCandidates(source: SourceDetail): KnowledgeImageCandidate[] {
+    const candidates: KnowledgeImageCandidate[] = []
+    const seen = new Set<string>()
+    if (source.html) {
+      const dom = new JSDOM(`<main>${source.html}</main>`)
+      const images = Array.from(dom.window.document.querySelectorAll('img')) as unknown as Array<{
+        getAttribute: (name: string) => string | null
+        closest: (selector: string) => { querySelector: (selector: string) => { textContent: string | null } | null } | null
+      }>
+      images.forEach((image, index) => {
+        const url = image.getAttribute('src')?.trim() ?? ''
+        if (!url.startsWith(`zhiji-asset://source/${source.id}/`) || seen.has(url)) return
+        const figure = image.closest('figure')
+        const label = figure?.querySelector('figcaption')?.textContent?.trim() ||
+          image.getAttribute('alt')?.trim() || image.getAttribute('title')?.trim() || `来源图片 ${index + 1}`
+        seen.add(url)
+        candidates.push({ label: label.slice(0, 220), url })
+      })
+    }
+
+    if (source.platform === 'paper') {
+      const reading = this.database.getPaperReading(source.id)
+      const pageTexts = paperPageTexts(source.content)
+      for (const page of reading?.pages ?? []) {
+        const labels = paperVisualLabels(pageTexts.get(page.pageNumber) ?? '')
+        if (!labels.length) continue
+        const top = page.height * 0.065
+        const bottom = page.height * 0.93
+        const intervals = (reading?.blocks ?? [])
+          .filter((block) => block.pageNumber === page.pageNumber)
+          .map((block) => ({ start: Math.max(top, block.y - 5), end: Math.min(bottom, block.y + block.height + 5) }))
+          .filter((entry) => entry.end > entry.start)
+          .sort((left, right) => left.start - right.start)
+        const merged: Array<{ start: number; end: number }> = []
+        for (const interval of intervals) {
+          const previous = merged.at(-1)
+          if (previous && interval.start <= previous.end + 5) previous.end = Math.max(previous.end, interval.end)
+          else merged.push({ ...interval })
+        }
+        const gaps: Array<{ start: number; end: number; score: number }> = []
+        let cursor = top
+        for (const interval of merged) {
+          if (interval.start - cursor >= page.height * 0.075) {
+            gaps.push({ start: cursor, end: interval.start, score: interval.start - cursor })
+          }
+          cursor = Math.max(cursor, interval.end)
+        }
+        if (bottom - cursor >= page.height * 0.075) gaps.push({ start: cursor, end: bottom, score: bottom - cursor })
+        const selected = gaps
+          .sort((left, right) => right.score - left.score)
+          .slice(0, labels.length)
+          .sort((left, right) => left.start - right.start)
+        const asset = page.imageAsset.split('/').map(encodeURIComponent).join('/')
+        const assetUrl = `zhiji-asset://source/${source.id}/${asset}`
+        selected.forEach((gap, index) => {
+          const url = knowledgeImageUrl(assetUrl, {
+            x: page.width * 0.045,
+            y: Math.max(0, gap.start - 8),
+            width: page.width * 0.91,
+            height: Math.min(page.height - gap.start, gap.end - gap.start + 16),
+            pageWidth: page.width,
+            pageHeight: page.height
+          })
+          if (seen.has(url)) return
+          seen.add(url)
+          candidates.push({ label: labels[index] ?? `原论文第 ${page.pageNumber} 页图表`, url })
+        })
+      }
+    }
+    return candidates.slice(0, 16)
   }
 
   saveSettings(input: {
@@ -369,7 +475,7 @@ ${memoryContext}`
     selectedText: string
     question?: string
   }): Promise<KnowledgeCardDraft> {
-    const source = this.database.getSource(input.sourceId)
+    const source = this.database.getSourceDetail(input.sourceId)
     if (!source) throw new Error('当前信息源不存在')
     const selectedText = input.selectedText.trim()
     if (!selectedText) throw new Error('请先选择一段值得保存的讲解')
@@ -378,6 +484,7 @@ ${memoryContext}`
     if (!this.keyStore.has()) return this.fallbackDraft(input.sourceId, selectedText, anchor)
 
     const existingCards = this.database.listCards(200)
+    const imageCandidates = this.knowledgeImageCandidates(source)
 
     const completion = await this.client().chat.completions.create({
       model: this.getSettings().model,
@@ -388,13 +495,11 @@ ${memoryContext}`
           content: `把用户选择的讲解整理为一张中文知识卡草稿。只输出 JSON：
 {
   "title": "唯一、具体的知识点名称",
-  "gist": "不超过 60 个汉字，一句话唤醒这个概念",
-  "mechanism": ["触发或输入", "关键作用过程", "得到的结果"],
-  "boundary": "适用条件、容易误解的点，或它不是什么",
+  "body": "可独立阅读的 Markdown 知识正文",
   "relationTitles": ["只能逐字选择已有知识卡的标题"],
   "confidence": 0到1之间的数字
 }
-不要虚构来源或知识。mechanism 保留 2–4 个有先后或因果关系的步骤。relationTitles 只能从用户消息给出的已有知识卡标题中选择；没有直接关联就返回空数组，绝不能创造知识库里不存在的名称。`
+不要虚构来源或知识。body 应根据概念本身选择最自然的表达：简单概念用一到数段文字即可；只有确有结构时才使用标题、列表、表格或公式。不要套用固定模板。图片只在能显著帮助理解架构、流程、图表或空间关系时使用，格式为 ![准确图注](候选图片的完整 url)，只能逐字使用候选图片 URL；没有必要或没有合适图片时不要插图。relationTitles 只能从用户消息给出的已有知识卡标题中选择；没有直接关联就返回空数组。`
         },
         {
           role: 'user',
@@ -402,6 +507,8 @@ ${memoryContext}`
 用户问题：${input.question ?? '未记录'}
 已有知识卡（关系只能从 title 中选择）：
 ${JSON.stringify(existingCards.map((card) => ({ title: card.title, summary: card.summary })))}
+可用的本地来源图片（按需选用，不能改写 url）：
+${JSON.stringify(imageCandidates)}
 选择内容：
 ${selectedText}`
         }
@@ -413,7 +520,7 @@ ${selectedText}`
     return {
       title,
       aliases: [],
-      body: knowledgeBodyFromPayload(payload as Record<string, unknown>, selectedText),
+      body: knowledgeBodyFromPayload(payload as Record<string, unknown>, selectedText, imageCandidates),
       relationTitles: canonicalRelationTitles(payload.relationTitles, existingCards, existing?.id),
       sourceId: input.sourceId,
       anchor,
@@ -486,6 +593,7 @@ ${selectedText}`
       updatedAt: new Date().toISOString()
     })
     const existingCards = this.database.listCards(120)
+    const imageCandidates = this.knowledgeImageCandidates(source)
     const sourceContent = source.content.slice(0, 60_000)
     const previousDrafts = previous.drafts.map((draft) => ({
       ...draft,
@@ -505,9 +613,7 @@ ${selectedText}`
   "cards": [
     {
       "title": "唯一、具体、可长期复用的原子知识点名称",
-      "gist": "不超过 60 个汉字，一句话唤醒这个概念",
-      "mechanism": ["触发或输入", "关键作用过程", "得到的结果"],
-      "boundary": "适用条件、容易误解的点，或它不是什么",
+      "body": "可独立阅读的 Markdown 知识正文",
       "relationTitles": ["只能逐字选择已有知识卡的标题"],
       "sourceQuote": "能在原文中逐字找到、最能支撑这张卡的短摘录",
       "confidence": 0到1之间的数字
@@ -523,9 +629,10 @@ ${selectedText}`
 5. sourceQuote 必须来自原文，控制在 15 到 180 字；不要改写。
 6. 如果候选与已有卡相同，title 优先沿用已有卡名称；系统会在下一步建议合并。
 7. 对纯图片或视频来源，只依据已保存的文案、字幕和 OCR 文本整理。
-8. gist 用来在 10 秒内唤醒记忆；mechanism 用 2–4 个有先后或因果关系的步骤解释机制；boundary 明确适用条件或常见误解。
-9. relationTitles 只能从“已有知识卡”的 title 中逐字选择；没有直接关联就返回空数组，绝不能创造不存在的卡。
-10. suggestedTitle 用于知识库检索：原题若已准确、具体就原样保留；只有域名、平台后缀、夸张口语或无法说明主题时才改写。不要在末尾添加“小红书”“微信公众号”“抖音”。`
+8. body 使用自然、准确的 Markdown。简单概念用一到数段文字即可；只有内容确有结构时才使用标题、列表、表格或公式，不要给所有卡套同一种模板。
+9. 图片只在能显著帮助理解架构、流程、图表或空间关系时使用。格式为 ![准确图注](候选图片的完整 url)，只能逐字使用候选图片 URL；无必要或无合适图片时不要插图。
+10. relationTitles 只能从“已有知识卡”的 title 中逐字选择；没有直接关联就返回空数组，绝不能创造不存在的卡。
+11. suggestedTitle 用于知识库检索：原题若已准确、具体就原样保留；只有域名、平台后缀、夸张口语或无法说明主题时才改写。不要在末尾添加“小红书”“微信公众号”“抖音”。`
         },
         {
           role: 'user',
@@ -534,6 +641,9 @@ ${selectedText}`
 
 已有知识卡（用于统一命名和识别重复）：
 ${JSON.stringify(existingCards)}
+
+可用的本地来源图片（按需选用，不能改写 url）：
+${JSON.stringify(imageCandidates)}
 
 此前已生成的本篇候选（更新时尽量保留稳定名称）：
 ${JSON.stringify(previousDrafts)}
@@ -553,7 +663,7 @@ ${sourceContent}`
       if (!value || typeof value !== 'object' || Array.isArray(value)) return []
       const card = value as Record<string, unknown>
       const title = typeof card.title === 'string' ? card.title.trim().slice(0, 100) : ''
-      const body = knowledgeBodyFromPayload(card, '')
+      const body = knowledgeBodyFromPayload(card, '', imageCandidates)
       if (!title || !body || seenTitles.has(title.toLocaleLowerCase())) return []
       seenTitles.add(title.toLocaleLowerCase())
       const quoteInput = typeof card.sourceQuote === 'string' ? card.sourceQuote.trim() : ''
@@ -656,7 +766,7 @@ ${sourceContent}`
     return {
       title,
       aliases: [],
-      body: formatKnowledgeBody(parseKnowledgeBody(selectedText)),
+      body: toKnowledgeMarkdown(selectedText),
       relationTitles: [],
       sourceId,
       anchor,

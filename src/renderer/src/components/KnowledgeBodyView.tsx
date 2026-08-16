@@ -1,31 +1,56 @@
-import { parseKnowledgeBody } from '../../../shared/knowledge-body'
+import ReactMarkdown, { defaultUrlTransform } from 'react-markdown'
+import remarkGfm from 'remark-gfm'
+import { toKnowledgeMarkdown } from '../../../shared/knowledge-body'
+import { parseKnowledgeImageUrl } from '../../../shared/knowledge-media'
 
 interface Props {
   body: string
   compact?: boolean
 }
 
-export function KnowledgeBodyView({ body, compact = false }: Props) {
-  const sections = parseKnowledgeBody(body)
-  const mechanism = compact ? sections.mechanism.slice(0, 3) : sections.mechanism
+function KnowledgeImage({ src = '', alt = '', title }: { src?: string; alt?: string; title?: string }) {
+  const { assetUrl, crop } = parseKnowledgeImageUrl(src)
+  if (!crop) {
+    return (
+      <figure className="knowledge-figure">
+        <img src={assetUrl} alt={alt} title={title} loading="lazy" />
+        {alt ? <figcaption>{alt}</figcaption> : null}
+      </figure>
+    )
+  }
   return (
-    <div className={`memory-card-body${compact ? ' compact' : ''}`}>
-      <section className="memory-card-gist">
-        <span>10 秒抓住</span>
-        <p>{sections.gist}</p>
-      </section>
-      {mechanism.length > 0 && (
-        <section className="memory-card-mechanism">
-          <div><span>1 分钟理解</span><strong>机制链</strong></div>
-          <ol>{mechanism.map((step, index) => <li key={`${index}-${step}`}>{step}</li>)}</ol>
-        </section>
-      )}
-      {sections.boundary && (
-        <section className="memory-card-boundary">
-          <span>别用错</span>
-          <p>{sections.boundary}</p>
-        </section>
-      )}
+    <figure className="knowledge-figure cropped">
+      <div className="knowledge-figure-crop" style={{ aspectRatio: `${crop.width} / ${crop.height}` }}>
+        <img
+          src={assetUrl}
+          alt={alt}
+          title={title}
+          loading="lazy"
+          style={{
+            width: `${(crop.pageWidth / crop.width) * 100}%`,
+            left: `${(-crop.x / crop.width) * 100}%`,
+            top: `${(-crop.y / crop.height) * 100}%`
+          }}
+        />
+      </div>
+      {alt ? <figcaption>{alt}</figcaption> : null}
+    </figure>
+  )
+}
+
+export function KnowledgeBodyView({ body, compact = false }: Props) {
+  return (
+    <div className={`knowledge-markdown${compact ? ' compact' : ''}`}>
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm]}
+        urlTransform={(url) => url.startsWith('zhiji-asset:') ? url : defaultUrlTransform(url)}
+        components={{
+          img: ({ src, alt, title }) => <KnowledgeImage src={src} alt={alt} title={title} />,
+          a: ({ children, ...props }) => <a {...props} target="_blank" rel="noreferrer">{children}</a>
+        }}
+      >
+        {toKnowledgeMarkdown(body)}
+      </ReactMarkdown>
     </div>
   )
 }

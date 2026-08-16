@@ -21,11 +21,13 @@ describe('AiService OpenAI-compatible integration', () => {
   let directory: string
   let database: ZhijiDatabase
   let server: Server
+  let approvedImageUrl: string
   const requests: Array<Record<string, unknown>> = []
 
   beforeEach(async () => {
     directory = mkdtempSync(join(tmpdir(), 'zhiji-ai-'))
     database = new ZhijiDatabase(join(directory, 'test.sqlite'))
+    approvedImageUrl = ''
     requests.length = 0
     server = createServer(async (request, response) => {
       if (request.method === 'GET' && request.url === '/models') {
@@ -61,11 +63,11 @@ describe('AiService OpenAI-compatible integration', () => {
           })
         } else if (serialized.includes('候选知识卡')) {
           content = JSON.stringify({ suggestedTitle: 'CUDA Graph：降低推理调度开销', cards: [
-            { title: 'CUDA Graph', gist: '记录并复用 GPU 操作图，降低重复提交开销。', mechanism: ['记录一组 GPU 操作', '整体重放已记录的操作'], boundary: '只降低提交与调度开销，不减少 Kernel 本身的计算量。', relationTitles: ['Kernel Launch'], sourceQuote: 'CUDA Graph 会记录一组 GPU 操作。', confidence: 0.94 },
-            { title: 'Kernel Launch 开销', gist: '逐个发射 Kernel 会带来固定调度开销。', mechanism: ['CPU 提交 Kernel', '运行时完成调度'], boundary: '计算量很大的单个 Kernel 中，固定开销占比可能较低。', relationTitles: ['CUDA Graph'], sourceQuote: '降低重复提交开销', confidence: 0.88 }
+            { title: 'CUDA Graph', body: `CUDA Graph 会记录并复用 GPU 操作图，降低重复提交开销。\n\n![CUDA Graph 流程](${approvedImageUrl})`, relationTitles: ['Kernel Launch'], sourceQuote: 'CUDA Graph 会记录一组 GPU 操作。', confidence: 0.94 },
+            { title: 'Kernel Launch 开销', body: '逐个发射 Kernel 会带来固定调度开销。', relationTitles: ['CUDA Graph'], sourceQuote: '降低重复提交开销', confidence: 0.88 }
           ] })
         } else {
-          content = JSON.stringify({ title: 'CUDA Graph', gist: '记录并复用 GPU 操作图，降低重复提交开销。', mechanism: ['记录操作', '整体重放'], boundary: '不减少 Kernel 自身计算量。', relationTitles: ['Kernel Launch'], confidence: 0.96 })
+          content = JSON.stringify({ title: 'CUDA Graph', body: `记录并复用 GPU 操作图，降低重复提交开销。\n\n![CUDA Graph 流程](${approvedImageUrl})\n\n![外部图片](https://example.com/not-allowed.png)`, relationTitles: ['Kernel Launch'], confidence: 0.96 })
         }
         response.writeHead(200, { 'content-type': 'application/json' })
         response.end(JSON.stringify({
@@ -95,7 +97,8 @@ describe('AiService OpenAI-compatible integration', () => {
     const textPath = join(sourceDirectory, 'article.txt')
     const articlePath = join(sourceDirectory, 'article.html')
     writeFileSync(textPath, 'CUDA Graph 会记录一组 GPU 操作。', 'utf8')
-    writeFileSync(articlePath, '<p>CUDA Graph 会记录一组 GPU 操作。</p>', 'utf8')
+    approvedImageUrl = `zhiji-asset://source/${source.id}/cuda-graph.png`
+    writeFileSync(articlePath, `<p>CUDA Graph 会记录一组 GPU 操作。</p><figure><img src="${approvedImageUrl}" alt="CUDA Graph 流程"><figcaption>CUDA Graph 流程</figcaption></figure>`, 'utf8')
     database.updateSource(source.id, { status: 'ready', textPath, archivedHtmlPath: articlePath, content: 'CUDA Graph 会记录一组 GPU 操作。' })
     const keyStore = new ApiKeyStore(join(directory, 'secrets.json'))
     keyStore.set('test-key')
@@ -122,8 +125,9 @@ describe('AiService OpenAI-compatible integration', () => {
       question: '它解决什么问题？'
     })
     expect(draft).toMatchObject({ title: 'CUDA Graph', aliases: [], relationTitles: [], confidence: 0.96 })
-    expect(draft.body).toContain('10 秒抓住')
-    expect(draft.body).toContain('别用错')
+    expect(draft.body).toContain('记录并复用 GPU 操作图')
+    expect(draft.body).toContain(approvedImageUrl)
+    expect(draft.body).not.toContain('not-allowed.png')
     expect(draft.anchor?.quote).toContain('CUDA Graph')
     expect(JSON.stringify(requests)).toContain('推理调度文章')
 

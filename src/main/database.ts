@@ -22,7 +22,7 @@ import type {
   SourceKnowledgeDrafts,
   SourcePlatform
 } from '../shared/types'
-import { parseKnowledgeBody } from '../shared/knowledge-body'
+import { toKnowledgeMarkdown } from '../shared/knowledge-body'
 
 type SqlValue = string | number | bigint | null | Uint8Array
 type Row = Record<string, SqlValue>
@@ -347,12 +347,18 @@ export class ZhijiDatabase {
 
   private cardSummaryFromRow(row: Row): KnowledgeCardSummary {
     const body = stringValue(row.body)
-    const gist = parseKnowledgeBody(body).gist
+    const markdown = toKnowledgeMarkdown(body)
+    const summary = markdown
+      .replace(/!\[[^\]]*\]\([^)]+\)/g, '')
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+      .replace(/[#*_`>~|]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
     return {
       id: stringValue(row.id),
       title: stringValue(row.title),
       aliases: parseJsonArray(row.aliases_json),
-      summary: (gist || body).replace(/[#*_`>\[\]]/g, '').replace(/\s+/g, ' ').slice(0, 180),
+      summary: summary.slice(0, 180),
       learningCount: numberValue(row.learning_count),
       sourceCount: numberValue(row.source_count),
       nextReviewAt: nullableString(row.next_review_at),

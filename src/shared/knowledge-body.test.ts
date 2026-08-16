@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest'
-import { formatKnowledgeBody, mergeKnowledgeBodies, parseKnowledgeBody } from './knowledge-body'
+import {
+  formatKnowledgeBody,
+  mergeKnowledgeBodies,
+  mergeKnowledgeMarkdown,
+  parseKnowledgeBody,
+  toKnowledgeMarkdown
+} from './knowledge-body'
+import { knowledgeImageUrl, parseKnowledgeImageUrl } from './knowledge-media'
 
 describe('knowledge body format', () => {
   it('round-trips the three memory layers', () => {
@@ -27,5 +34,33 @@ describe('knowledge body format', () => {
     expect(merged.mechanism).toContain('新步骤')
     expect(merged.boundary).toContain('旧边界。')
     expect(merged.boundary).toContain('新边界。')
+  })
+
+  it('presents legacy cards as ordinary Markdown and keeps new Markdown unchanged', () => {
+    const legacy = formatKnowledgeBody({
+      gist: 'KV Cache 复用历史键值。',
+      mechanism: ['保存历史 token 的 K/V', '只计算新增 token'],
+      boundary: '会增加显存占用。'
+    })
+    expect(toKnowledgeMarkdown(legacy)).toBe('KV Cache 复用历史键值。\n\n1. 保存历史 token 的 K/V\n2. 只计算新增 token\n\n会增加显存占用。')
+
+    const markdown = 'Transformer 使用多头注意力。\n\n![Transformer 架构](zhiji-asset://source/source-1/transformer.png)'
+    expect(toKnowledgeMarkdown(markdown)).toBe(markdown)
+    expect(mergeKnowledgeMarkdown('已有解释。', '新的补充。')).toBe('已有解释。\n\n新的补充。')
+  })
+
+  it('round-trips a cropped local paper figure URL', () => {
+    const url = knowledgeImageUrl('zhiji-asset://source/source-1/page-4.png', {
+      x: 12.5,
+      y: 100,
+      width: 500,
+      height: 240,
+      pageWidth: 612,
+      pageHeight: 792
+    })
+    expect(parseKnowledgeImageUrl(url)).toEqual({
+      assetUrl: 'zhiji-asset://source/source-1/page-4.png',
+      crop: { x: 12.5, y: 100, width: 500, height: 240, pageWidth: 612, pageHeight: 792 }
+    })
   })
 })

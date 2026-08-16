@@ -88,3 +88,23 @@ export const mergeKnowledgeBodies = (existingBody: string, incomingBody: string)
     boundary
   })
 }
+
+export const toKnowledgeMarkdown = (body: string): string => {
+  const sections = parseKnowledgeBody(body)
+  if (!sections.structured) return body.trim()
+  return [
+    sections.gist,
+    sections.mechanism.length > 1
+      ? sections.mechanism.map((item, index) => `${index + 1}. ${item}`).join('\n')
+      : sections.mechanism[0] ?? '',
+    sections.boundary
+  ].filter(Boolean).join('\n\n').trim()
+}
+
+export const mergeKnowledgeMarkdown = (existingBody: string, incomingBody: string): string => {
+  const existing = toKnowledgeMarkdown(existingBody)
+  const incoming = toKnowledgeMarkdown(incomingBody)
+  if (!existing) return incoming
+  if (!incoming || existing.includes(incoming)) return existing
+  return `${existing}\n\n${incoming}`
+}
