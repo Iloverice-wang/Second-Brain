@@ -4,12 +4,13 @@ import {
   dialog,
   ipcMain,
   protocol,
+  session,
   shell
 } from 'electron'
 import { join, extname } from 'node:path'
 import { createReadStream, existsSync, rmSync, statSync } from 'node:fs'
 import { Readable } from 'node:stream'
-import type { ChatRequest, ImportResult, KnowledgeCardDraft } from '../shared/types'
+import type { ChatRequest, ImportResult, KnowledgeCardDraft, PaperSearchResult } from '../shared/types'
 import type { IpcMainInvokeEvent } from 'electron'
 import { ZhijiDatabase } from './database'
 import { SourceService } from './source-service'
@@ -18,6 +19,7 @@ import { AiService, ApiKeyStore } from './ai-service'
 import { BrowserController } from './browser-controller'
 import { BackupService } from './backup-service'
 import { WeixinInboxService } from './weixin-service'
+import { PaperService } from './paper-service'
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -36,6 +38,7 @@ let ai: AiService | null = null
 let browser: BrowserController | null = null
 let backup: BackupService | null = null
 let weixin: WeixinInboxService | null = null
+let papers: PaperService | null = null
 
 const mimeForPath = (path: string): string => {
   const extension = extname(path).toLocaleLowerCase()
@@ -66,10 +69,10 @@ const isExternalHttpUrl = (value: string): boolean => {
 }
 
 const requireServices = () => {
-  if (!database || !sources || !ai || !browser || !backup || !weixin || !mainWindow) {
+  if (!database || !sources || !ai || !browser || !backup || !weixin || !papers || !mainWindow) {
     throw new Error('应用服务尚未初始化')
   }
-  return { database, sources, ai, browser, backup, weixin, mainWindow }
+  return { database, sources, ai, browser, backup, weixin, papers, mainWindow }
 }
 
 const createWindow = (): void => {
@@ -125,7 +128,7 @@ const createWindow = (): void => {
 }
 
 const registerProtocol = (): void => {
-  protocol.handle('zhiji-asset', async (request) => {
+  const handleAsset = async (request: Request): Promise<Response> => {
     const url = new URL(request.url)
     if (url.hostname !== 'source' || !sources) return new Response('Not found', { status: 404 })
     const [, sourceId, ...parts] = url.pathname.split('/')
@@ -153,7 +156,9 @@ const registerProtocol = (): void => {
     }
     headers['content-length'] = String(size)
     return new Response(Readable.toWeb(createReadStream(assetPath)) as ReadableStream, { status: 200, headers })
-  })
+  }
+  protocol.handle('zhiji-asset', handleAsset)
+  session.fromPartition('persist:source-browser').protocol.handle('zhiji-asset', handleAsset)
 }
 
 const registerIpc = (): void => {
@@ -203,6 +208,12 @@ const registerIpc = (): void => {
     for (const path of result.filePaths) imports.push(await services.sources.importFile(path))
     return imports
   })
+  handle('papers:search', (_event, query: string) => requireServices().papers.search(query))
+  handle('papers:import', (_event, paper: PaperSearchResult) => requireServices().papers.importPaper(paper))
+  handle('papers:get-reading', (_event, sourceId: string) => requireServices().papers.getReading(sourceId))
+  handle('papers:retry-translation', (_event, sourceId: string) =>
+    requireServices().papers.retryTranslation(sourceId)
+  )
   handle('sources:archive-current', async (_event, sourceId: string) => {
     const services = requireServices()
     await services.browser.waitUntilReady()
@@ -258,7 +269,12 @@ const registerIpc = (): void => {
   handle('reviews:submit', (_event, input) => requireServices().database.submitReview(input))
 
   handle('settings:get', () => requireServices().ai.getSettings())
-  handle('settings:save', (_event, input) => requireServices().ai.saveSettings(input))
+  handle('settings:save', (_event, input) => {
+    const services = requireServices()
+    const result = services.ai.saveSettings(input)
+    services.papers.resumeTranslations()
+    return result
+  })
   handle('settings:test-ai', () => requireServices().ai.testConnection())
   handle('weixin:status', () => requireServices().weixin.status())
   handle('weixin:start-pairing', () => requireServices().weixin.startPairing())
@@ -334,6 +350,8 @@ app.whenReady().then(() => {
   sources = new SourceService(database, ocr)
   ai = new AiService(database, new ApiKeyStore())
   ai.resumeSourceKnowledgeDrafts()
+  papers = new PaperService(database, sources, ai)
+  papers.resumeTranslations()
   backup = new BackupService(database, sources.sourceRoot)
   weixin = new WeixinInboxService(database, (count) => {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('inbox:changed', count)
@@ -355,6 +373,7 @@ app.on('second-instance', () => createWindow())
 app.on('before-quit', () => {
   weixin?.stop()
   weixin = null
+  papers = null
   database?.close()
   database = null
 })

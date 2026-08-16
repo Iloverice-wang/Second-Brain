@@ -1,5 +1,5 @@
 export type SourceKind = 'web' | 'image' | 'pdf' | 'text'
-export type SourcePlatform = 'wechat' | 'xiaohongshu' | 'douyin' | 'web' | 'local'
+export type SourcePlatform = 'wechat' | 'xiaohongshu' | 'douyin' | 'paper' | 'web' | 'local'
 export type SourceStatus = 'pending' | 'ready' | 'failed'
 export type CardDecision = 'create' | 'supplement'
 export type ReviewRating = 'forgot' | 'fuzzy' | 'remembered'
@@ -215,6 +215,61 @@ export interface ImportResult {
   warning?: string
 }
 
+export type PaperProvider = 'openalex' | 'arxiv'
+
+export interface PaperSearchResult {
+  provider: PaperProvider
+  providerId: string
+  title: string
+  authors: string[]
+  year: number | null
+  venue: string | null
+  abstract: string | null
+  landingUrl: string
+  pdfUrl: string | null
+  doi: string | null
+  arxivId: string | null
+  citationCount: number
+  openAccess: boolean
+}
+
+export type PaperTranslationStatus =
+  | 'idle'
+  | 'waiting-ai'
+  | 'translating'
+  | 'ready'
+  | 'failed'
+
+export interface PaperReadingBlock {
+  index: number
+  pageNumber: number
+  english: string
+  chinese: string | null
+  status: 'idle' | 'translating' | 'ready' | 'failed'
+  error: string | null
+}
+
+export interface PaperReadingData {
+  sourceId: string
+  provider: PaperProvider
+  providerId: string
+  title: string
+  authors: string[]
+  year: number | null
+  venue: string | null
+  abstract: string | null
+  landingUrl: string
+  pdfUrl: string | null
+  doi: string | null
+  arxivId: string | null
+  citationCount: number
+  translationStatus: PaperTranslationStatus
+  translationError: string | null
+  completedBlocks: number
+  totalBlocks: number
+  blocks: PaperReadingBlock[]
+}
+
 export interface BackupResult {
   canceled: boolean
   path?: string
@@ -238,6 +293,10 @@ export interface ZhijiApi {
   getSource(id: string): Promise<SourceDetail | null>
   createWebSource(url: string): Promise<ImportResult>
   importFiles(): Promise<ImportResult[]>
+  searchPapers(query: string): Promise<PaperSearchResult[]>
+  importPaper(paper: PaperSearchResult): Promise<ImportResult>
+  getPaperReading(sourceId: string): Promise<PaperReadingData | null>
+  retryPaperTranslation(sourceId: string): Promise<PaperReadingData | null>
   archiveCurrentSource(sourceId: string): Promise<SourceDetail>
   removeSource(id: string): Promise<void>
   listCards(): Promise<KnowledgeCardSummary[]>

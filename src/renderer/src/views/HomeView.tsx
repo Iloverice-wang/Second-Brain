@@ -2,7 +2,9 @@ import { useCallback, useEffect, useState } from 'react'
 import {
   ArrowRight,
   BookOpenText,
+  Download,
   FilePlus2,
+  GraduationCap,
   ImagePlus,
   Link2,
   LoaderCircle,
@@ -12,6 +14,7 @@ import {
 import type {
   DashboardData,
   KnowledgeCard,
+  PaperSearchResult,
   SearchResult,
   Source
 } from '../../../shared/types'
@@ -32,6 +35,10 @@ export function HomeView({ onOpenSource, onOpenCard, onOpenLibrary, onReview, no
   const [results, setResults] = useState<SearchResult[]>([])
   const [importing, setImporting] = useState(false)
   const [searching, setSearching] = useState(false)
+  const [paperQuery, setPaperQuery] = useState('')
+  const [paperResults, setPaperResults] = useState<PaperSearchResult[]>([])
+  const [paperSearching, setPaperSearching] = useState(false)
+  const [paperImportingId, setPaperImportingId] = useState<string | null>(null)
 
   const load = useCallback(async () => {
     setDashboard(await window.zhiji.dashboard())
@@ -85,6 +92,35 @@ export function HomeView({ onOpenSource, onOpenCard, onOpenLibrary, onReview, no
       notify(errorMessage(error), 'error')
     } finally {
       setImporting(false)
+    }
+  }
+
+  const searchPapers = async (): Promise<void> => {
+    if (!paperQuery.trim() || paperSearching) return
+    setPaperSearching(true)
+    try {
+      const next = await window.zhiji.searchPapers(paperQuery)
+      setPaperResults(next)
+      if (!next.length) notify('没有找到匹配论文，可以尝试输入完整标题或作者名', 'neutral')
+    } catch (error) {
+      notify(errorMessage(error), 'error')
+    } finally {
+      setPaperSearching(false)
+    }
+  }
+
+  const importPaper = async (paper: PaperSearchResult): Promise<void> => {
+    if (paperImportingId) return
+    setPaperImportingId(paper.providerId)
+    try {
+      const result = await window.zhiji.importPaper(paper)
+      notify(result.warning || '论文已保存到本地，正在后台生成学术译文和知识候选', result.warning ? 'neutral' : 'success')
+      await load()
+      onOpenSource(result.source)
+    } catch (error) {
+      notify(errorMessage(error), 'error')
+    } finally {
+      setPaperImportingId(null)
     }
   }
 
@@ -167,6 +203,58 @@ export function HomeView({ onOpenSource, onOpenCard, onOpenLibrary, onReview, no
             <button className="button ghost" onClick={() => void importFiles()} disabled={importing}>
               <ImagePlus size={17} /> 图片或 PDF
             </button>
+          </section>
+
+          <section className="paper-search-panel" aria-labelledby="paper-search-title">
+            <div className="paper-search-heading">
+              <span className="paper-search-icon"><GraduationCap size={19} /></span>
+              <div>
+                <h2 id="paper-search-title">搜索并精读论文</h2>
+                <p>从 OpenAlex 与 arXiv 查找开放论文，下载后在本地进行双语阅读。</p>
+              </div>
+            </div>
+            <div className="paper-search-entry">
+              <Search size={17} />
+              <input
+                value={paperQuery}
+                onChange={(event) => setPaperQuery(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') void searchPapers()
+                }}
+                placeholder="输入论文标题、作者或关键词，例如 Speculative Decoding DEL"
+                aria-label="搜索论文"
+              />
+              <button className="button primary compact" onClick={() => void searchPapers()} disabled={paperSearching || !paperQuery.trim()}>
+                {paperSearching ? <LoaderCircle className="spin" size={15} /> : <Search size={15} />}
+                搜索论文
+              </button>
+            </div>
+            {paperResults.length > 0 && (
+              <div className="paper-results" aria-label="论文搜索结果">
+                {paperResults.map((paper) => (
+                  <article key={paper.providerId} className="paper-result">
+                    <div className="paper-result-main">
+                      <div className="paper-result-meta">
+                        <span>{paper.year || '年份未知'}</span>
+                        <span>{paper.venue || (paper.provider === 'arxiv' ? 'arXiv' : 'OpenAlex')}</span>
+                        <span>{paper.pdfUrl ? '开放 PDF' : '未找到开放 PDF'}</span>
+                      </div>
+                      <h3>{paper.title}</h3>
+                      <p className="paper-authors">{paper.authors.slice(0, 5).join(' · ') || '作者信息未收录'}{paper.authors.length > 5 ? ' 等' : ''}</p>
+                      {paper.abstract ? <p className="paper-abstract">{paper.abstract}</p> : null}
+                    </div>
+                    <button
+                      className="button ghost paper-import-button"
+                      disabled={!paper.pdfUrl || Boolean(paperImportingId)}
+                      onClick={() => void importPaper(paper)}
+                    >
+                      {paperImportingId === paper.providerId ? <LoaderCircle className="spin" size={16} /> : <Download size={16} />}
+                      {paperImportingId === paper.providerId ? '下载并解析…' : paper.pdfUrl ? '下载并阅读' : '仅有索引'}
+                    </button>
+                  </article>
+                ))}
+              </div>
+            )}
           </section>
 
           {(dashboard?.dueReviews.length ?? 0) > 0 && (

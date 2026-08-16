@@ -1,10 +1,11 @@
 import { BrowserWindow, WebContentsView, session } from 'electron'
 import type { Rectangle } from 'electron'
+import { basename } from 'node:path'
 import type { BrowserState, Source } from '../shared/types'
 
 const isSafeNavigation = (value: string): boolean => {
   try {
-    return ['http:', 'https:'].includes(new URL(value).protocol)
+    return ['http:', 'https:', 'zhiji-asset:'].includes(new URL(value).protocol)
   } catch {
     return false
   }
@@ -60,12 +61,15 @@ export class BrowserController {
   }
 
   async show(source: Source): Promise<BrowserState> {
-    if (!source.url) throw new Error('这个信息源没有原始网页链接')
+    const targetUrl = source.platform === 'paper' && source.originalPath
+      ? `zhiji-asset://source/${source.id}/${encodeURIComponent(basename(source.originalPath))}`
+      : source.url
+    if (!targetUrl) throw new Error('这个信息源没有可打开的原始内容')
     const view = this.ensureView()
-    if (view.webContents.getURL() !== source.url) {
-      if (!this.loadPromise || this.loadingUrl !== source.url) {
-        this.loadingUrl = source.url
-        this.loadPromise = view.webContents.loadURL(source.url).finally(() => {
+    if (view.webContents.getURL() !== targetUrl) {
+      if (!this.loadPromise || this.loadingUrl !== targetUrl) {
+        this.loadingUrl = targetUrl
+        this.loadPromise = view.webContents.loadURL(targetUrl).finally(() => {
           this.loadPromise = null
           this.loadingUrl = null
         })

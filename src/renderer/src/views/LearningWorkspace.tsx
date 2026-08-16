@@ -12,10 +12,12 @@ import {
   FileDown,
   Highlighter,
   Link2,
+  Languages,
   LoaderCircle,
   MessageCircleQuestion,
   MoreHorizontal,
   RefreshCw,
+  RotateCcw,
   Save,
   Send,
   Sparkles,
@@ -31,6 +33,7 @@ import type {
   ChatMessage,
   KnowledgeCard,
   KnowledgeCardDraft,
+  PaperReadingData,
   Source,
   SourceDetail,
   SourceKnowledgeDrafts
@@ -62,6 +65,8 @@ interface CompletionCandidate {
   selected: boolean
   expanded: boolean
 }
+
+type ReadingViewMode = 'original' | 'reader' | 'bilingual' | 'chinese'
 
 const findTextRange = (root: HTMLElement, quote: string): Range | null => {
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
@@ -114,7 +119,7 @@ const findTextRange = (root: HTMLElement, quote: string): Range | null => {
 
 export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, onOpenSettings, notify }: Props) {
   const [source, setSource] = useState<SourceDetail | null>(null)
-  const [viewMode, setViewMode] = useState<'original' | 'reader'>('reader')
+  const [viewMode, setViewMode] = useState<ReadingViewMode>('reader')
   const [browserState, setBrowserState] = useState<BrowserState>(emptyBrowserState)
   const [archiving, setArchiving] = useState(false)
   const [selectedCard, setSelectedCard] = useState<KnowledgeCard | null>(null)
@@ -134,6 +139,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
   const [organizeAttempted, setOrganizeAttempted] = useState(false)
   const [organizeError, setOrganizeError] = useState<string | null>(null)
   const [sourceAnalysis, setSourceAnalysis] = useState<SourceKnowledgeDrafts | null>(null)
+  const [paperReading, setPaperReading] = useState<PaperReadingData | null>(null)
   const browserHostRef = useRef<HTMLDivElement>(null)
   const readerRef = useRef<HTMLDivElement>(null)
   const chatEndRef = useRef<HTMLDivElement>(null)
@@ -146,7 +152,15 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     const detail = await window.zhiji.getSource(sourceId)
     if (!detail) throw new Error('信息源不存在')
     setSource(detail)
-    setViewMode(initialQuote && detail.html ? 'reader' : detail.kind === 'web' && detail.url ? 'original' : 'reader')
+    setViewMode(
+      initialQuote && detail.html
+        ? 'reader'
+        : detail.platform === 'paper'
+          ? 'bilingual'
+          : detail.kind === 'web' && detail.url
+            ? 'original'
+            : 'reader'
+    )
     setMessages([])
     setDraft(null)
     setSessionCards([])
@@ -154,12 +168,31 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     setOrganizeAttempted(false)
     setOrganizeError(null)
     setSourceAnalysis(null)
+    setPaperReading(null)
     analysisRequestedRef.current = null
   }, [initialQuote, sourceId])
 
   useEffect(() => {
     void loadSource().catch((error) => notify(errorMessage(error), 'error'))
   }, [loadSource, notify])
+
+  useEffect(() => {
+    if (!source || source.platform !== 'paper') {
+      setPaperReading(null)
+      return
+    }
+    let disposed = false
+    const loadPaper = async (): Promise<void> => {
+      const reading = await window.zhiji.getPaperReading(source.id)
+      if (!disposed) setPaperReading(reading)
+    }
+    void loadPaper().catch((error) => notify(errorMessage(error), 'error'))
+    const timer = window.setInterval(() => void loadPaper().catch(() => undefined), 1400)
+    return () => {
+      disposed = true
+      window.clearInterval(timer)
+    }
+  }, [source?.id, source?.platform, notify])
 
   useEffect(() => {
     if (!source || source.status !== 'ready' || !source.content.trim()) return
@@ -289,6 +322,27 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     )
   }, [source])
 
+  const paperBlocks = useMemo(() => {
+    if (!source || !paperReading) return []
+    const terms = source.relatedCards.map((card) => ({ id: card.id, title: card.title, aliases: card.aliases }))
+    const toHtml = (text: string): string => {
+      const escaped = text
+        .replaceAll('&', '&amp;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;')
+        .replaceAll('"', '&quot;')
+      return highlightKnowledgeTerms(
+        escaped.split(/\n+/).filter(Boolean).map((line) => `<p>${line}</p>`).join(''),
+        terms
+      )
+    }
+    return paperReading.blocks.map((block) => ({
+      ...block,
+      englishHtml: toHtml(block.english),
+      chineseHtml: block.chinese ? toHtml(block.chinese) : ''
+    }))
+  }, [paperReading, source])
+
   useEffect(() => {
     if (!initialQuote || viewMode !== 'reader' || !readerRef.current || !readerHtml) return
     const frame = window.requestAnimationFrame(() => {
@@ -328,6 +382,17 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
       notify(errorMessage(error), 'error')
     } finally {
       setArchiving(false)
+    }
+  }
+
+  const retryPaperTranslation = async (): Promise<void> => {
+    if (!source || source.platform !== 'paper') return
+    try {
+      const reading = await window.zhiji.retryPaperTranslation(source.id)
+      setPaperReading(reading)
+      notify('已继续后台翻译，会从未完成的段落接着处理', 'success')
+    } catch (error) {
+      notify(errorMessage(error), 'error')
     }
   }
 
@@ -481,7 +546,9 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
   const showCompletion = (): void => {
     setCompletionIds(new Set(sessionCards.map((card) => card.id)))
     setCompletionOpen(true)
-    if (viewMode === 'original' && source?.html) setViewMode('reader')
+    if (viewMode === 'original' && source?.html) {
+      setViewMode(source.platform === 'paper' ? 'bilingual' : 'reader')
+    }
     if (!organizeAttempted) void organizeSourceKnowledge()
   }
 
@@ -515,6 +582,9 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
   }
 
   const selectedKnowledgeCount = completionIds.size + completionCandidates.filter((entry) => entry.selected).length
+  const paperProgress = paperReading?.totalBlocks
+    ? Math.round((paperReading.completedBlocks / paperReading.totalBlocks) * 100)
+    : 0
 
   if (!source) {
     return <div className="center-empty"><LoaderCircle className="spin" size={28} /><p>正在打开学习现场…</p></div>
@@ -570,12 +640,33 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
             <button className="icon-button" disabled={viewMode !== 'original'} onClick={() => void window.zhiji.browserReload().then(setBrowserState)}><RefreshCw className={browserState.loading ? 'spin' : ''} size={15} /></button>
           </div>
           <div className="source-view-switch">
-            {source.kind === 'web' && source.url ? (
-              <button className={viewMode === 'original' ? 'is-active' : ''} onClick={() => setViewMode('original')}>原网页</button>
-            ) : null}
-            <button className={viewMode === 'reader' ? 'is-active' : ''} disabled={!source.html} onClick={() => setViewMode('reader')}>阅读模式</button>
+            {source.platform === 'paper' ? (
+              <>
+                <button className={viewMode === 'original' ? 'is-active' : ''} onClick={() => setViewMode('original')}>原 PDF</button>
+                <button className={viewMode === 'reader' ? 'is-active' : ''} onClick={() => setViewMode('reader')}>英文</button>
+                <button className={viewMode === 'bilingual' ? 'is-active' : ''} onClick={() => setViewMode('bilingual')}>中英对照</button>
+                <button className={viewMode === 'chinese' ? 'is-active' : ''} onClick={() => setViewMode('chinese')}>中文</button>
+              </>
+            ) : (
+              <>
+                {source.kind === 'web' && source.url ? (
+                  <button className={viewMode === 'original' ? 'is-active' : ''} onClick={() => setViewMode('original')}>原网页</button>
+                ) : null}
+                <button className={viewMode === 'reader' ? 'is-active' : ''} disabled={!source.html} onClick={() => setViewMode('reader')}>阅读模式</button>
+              </>
+            )}
           </div>
           <div className="source-toolbar-actions">
+            {source.platform === 'paper' && paperReading ? (
+              <span className={`paper-translation-compact ${paperReading.translationStatus}`}>
+                <Languages size={14} />
+                {paperReading.translationStatus === 'ready'
+                  ? '译文完成'
+                  : paperReading.translationStatus === 'failed'
+                    ? '翻译中断'
+                    : `${paperProgress}%`}
+              </span>
+            ) : null}
             <button className="button ghost compact" onClick={() => void captureSelection()}><Highlighter size={15} /> 引用选中</button>
             {source.kind === 'web' && (
               <button className="button ghost compact" onClick={() => void archive()} disabled={archiving}>
@@ -589,12 +680,12 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
         <div className="source-content-shell">
           {viewMode === 'original' ? (
             <div ref={browserHostRef} className="browser-host">
-              <div className="browser-underlay"><ExternalLink size={20} /><p>原网页正在独立安全容器中显示</p></div>
+              <div className="browser-underlay"><ExternalLink size={20} /><p>{source.platform === 'paper' ? '本地 PDF 正在独立安全容器中显示' : '原网页正在独立安全容器中显示'}</p></div>
             </div>
           ) : (
             <div
               ref={readerRef}
-              className="reader-content page-scroll"
+              className={`reader-content page-scroll${source.platform === 'paper' ? ' paper-reader-content' : ''}`}
               onClick={(event) => {
                 const target = (event.target as HTMLElement).closest<HTMLElement>('[data-card-id]')
                 if (target?.dataset.cardId) void openRelatedCard(target.dataset.cardId)
@@ -605,7 +696,72 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
                 <h1>{source.title}</h1>
                 {source.excerpt ? <blockquote>{source.excerpt}</blockquote> : null}
               </header>
-              {readerHtml ? (
+              {source.platform === 'paper' && paperReading ? (
+                <>
+                  <div className={`paper-translation-banner ${paperReading.translationStatus}`}>
+                    <span className="paper-translation-symbol"><Languages size={17} /></span>
+                    <span>
+                      <strong>
+                        {paperReading.translationStatus === 'ready'
+                          ? '严谨学术译文已完成'
+                          : paperReading.translationStatus === 'failed'
+                            ? '后台翻译已中断'
+                            : paperReading.translationStatus === 'waiting-ai'
+                              ? '等待连接 AI'
+                              : '正在后台生成严谨学术译文'}
+                      </strong>
+                      <small>
+                        {paperReading.completedBlocks}/{paperReading.totalBlocks} 段 · {paperProgress}%
+                        {paperReading.translationError ? ` · ${paperReading.translationError}` : ' · 退出应用后下次会自动续传'}
+                      </small>
+                    </span>
+                    {['failed', 'waiting-ai'].includes(paperReading.translationStatus) ? (
+                      <button className="button ghost compact" onClick={() => void retryPaperTranslation()}>
+                        <RotateCcw size={14} /> 继续翻译
+                      </button>
+                    ) : null}
+                  </div>
+                  <div className={`paper-reading-blocks ${viewMode}`}>
+                    {paperBlocks.map((block) => (
+                      <section key={block.index} className="paper-reading-block" data-page={block.pageNumber}>
+                        <span className="paper-page-label">P. {block.pageNumber}</span>
+                        {viewMode === 'bilingual' ? (
+                          <div className="paper-parallel-text">
+                            <article className="paper-language english">
+                              <small>ENGLISH</small>
+                              <div dangerouslySetInnerHTML={{ __html: block.englishHtml }} />
+                            </article>
+                            <article className="paper-language chinese">
+                              <small>中文译文</small>
+                              {block.chineseHtml ? (
+                                <div dangerouslySetInnerHTML={{ __html: block.chineseHtml }} />
+                              ) : (
+                                <div className="paper-translation-placeholder">
+                                  {block.status === 'failed' ? '这一段翻译失败，点击上方“继续翻译”重试。' : '这段译文正在后台生成…'}
+                                </div>
+                              )}
+                            </article>
+                          </div>
+                        ) : viewMode === 'chinese' ? (
+                          <article className="paper-language chinese single">
+                            {block.chineseHtml ? (
+                              <div dangerouslySetInnerHTML={{ __html: block.chineseHtml }} />
+                            ) : (
+                              <div className="paper-translation-placeholder">
+                                <LoaderCircle className="spin" size={16} /> 译文正在生成；你可以先切到英文继续阅读。
+                              </div>
+                            )}
+                          </article>
+                        ) : (
+                          <article className="paper-language english single">
+                            <div dangerouslySetInnerHTML={{ __html: block.englishHtml }} />
+                          </article>
+                        )}
+                      </section>
+                    ))}
+                  </div>
+                </>
+              ) : readerHtml ? (
                 <div className="reader-article" dangerouslySetInnerHTML={{ __html: readerHtml }} />
               ) : (
                 <div className="center-empty reader-empty">
@@ -738,7 +894,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
       <aside className="ai-pane">
         <header className="ai-pane-header">
           <span className="ai-avatar"><Sparkles size={17} /></span>
-          <div><strong>陪读 AI</strong><small>当前文章 + 你的第二大脑</small></div>
+          <div><strong>陪读 AI</strong><small>{source.platform === 'paper' ? '当前论文 + 你的第二大脑' : '当前文章 + 你的第二大脑'}</small></div>
           <button className="icon-button quiet"><MoreHorizontal size={17} /></button>
         </header>
 

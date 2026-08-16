@@ -4,6 +4,29 @@ import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { ZhijiDatabase } from '../../src/main/database'
 
+const makeTextPdf = (text: string): Buffer => {
+  const escaped = text.replaceAll('\\', '\\\\').replaceAll('(', '\\(').replaceAll(')', '\\)')
+  const stream = `BT /F1 14 Tf 72 720 Td (${escaped}) Tj ET`
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    `<< /Length ${Buffer.byteLength(stream)} >>\nstream\n${stream}\nendstream`
+  ]
+  let body = '%PDF-1.4\n'
+  const offsets = [0]
+  objects.forEach((object, index) => {
+    offsets.push(Buffer.byteLength(body))
+    body += `${index + 1} 0 obj\n${object}\nendobj\n`
+  })
+  const xrefOffset = Buffer.byteLength(body)
+  body += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`
+  body += offsets.slice(1).map((offset) => `${String(offset).padStart(10, '0')} 00000 n \n`).join('')
+  body += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`
+  return Buffer.from(body)
+}
+
 test('imports, archives, reads, and remembers a local article', async () => {
   const server = createServer((_request, response) => {
     response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
@@ -189,5 +212,109 @@ test('offers whole-source knowledge candidates before completing a read', async 
   } finally {
     await electronApp.close()
     await new Promise<void>((resolve) => mockServer.close(() => resolve()))
+  }
+})
+
+test('searches, downloads, translates, and reads an open paper bilingually', async () => {
+  const dataDirectory = join(process.cwd(), 'test-results', 'electron-paper-data')
+  rmSync(dataDirectory, { recursive: true, force: true })
+  mkdirSync(dataDirectory, { recursive: true })
+  const pdf = makeTextPdf('DEL dynamically selects the exit layer and speculation length for self-speculative decoding.')
+
+  const server = createServer(async (request, response) => {
+    const host = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+    if (request.method === 'GET' && request.url?.startsWith('/works')) {
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(JSON.stringify({ results: [{
+        id: 'https://openalex.org/W4416528980',
+        display_name: 'DEL: Context-Aware Dynamic Exit Layer for Efficient Self-Speculative Decoding',
+        publication_year: 2025,
+        authorships: [{ author: { display_name: 'Hossein Entezari Zarch' } }, { author: { display_name: 'Lei Gao' } }],
+        primary_location: { landing_page_url: `${host}/paper`, source: { display_name: 'COLM' } },
+        best_oa_location: { pdf_url: `${host}/paper.pdf` },
+        open_access: { is_oa: true },
+        doi: 'https://doi.org/10.48550/arxiv.2504.05598',
+        abstract_inverted_index: { DEL: [0], dynamically: [1], selects: [2], configuration: [3] },
+        cited_by_count: 0
+      }] }))
+      return
+    }
+    if (request.method === 'GET' && request.url?.startsWith('/api/query')) {
+      response.writeHead(200, { 'content-type': 'application/atom+xml' })
+      response.end('<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"></feed>')
+      return
+    }
+    if (request.method === 'GET' && request.url === '/paper.pdf') {
+      response.writeHead(200, { 'content-type': 'application/pdf', 'content-length': String(pdf.byteLength) })
+      response.end(pdf)
+      return
+    }
+    if (request.method === 'POST' && request.url?.includes('/chat/completions')) {
+      const chunks: Buffer[] = []
+      for await (const chunk of request) chunks.push(Buffer.from(chunk))
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { messages?: Array<{ content?: string }> }
+      const system = body.messages?.[0]?.content ?? ''
+      const content = system.includes('英文学术论文译者')
+        ? 'DEL 会为自投机解码动态选择退出层与推测长度。'
+        : JSON.stringify({ suggestedTitle: '不应替换论文原题', cards: [{
+            title: '动态退出层', aliases: ['Dynamic Exit Layer', 'DEL'],
+            body: '根据当前上下文动态选择用于起草的退出层。', relationTitles: ['投机解码'],
+            sourceQuote: 'DEL dynamically selects the exit layer', confidence: 0.96
+          }] })
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(JSON.stringify({
+        id: 'paper-ai', object: 'chat.completion', created: 0, model: 'test-model',
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content } }]
+      }))
+      return
+    }
+    response.writeHead(404).end()
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  if (!address || typeof address === 'string') throw new Error('Paper test server did not start')
+
+  const electronApp = await electron.launch({
+    args: ['.', `--user-data-dir=${dataDirectory}`],
+    env: {
+      ...process.env,
+      NODE_ENV: 'test',
+      ZHIJI_OPENALEX_BASE_URL: `http://127.0.0.1:${address.port}`,
+      ZHIJI_ARXIV_BASE_URL: `http://127.0.0.1:${address.port}`,
+      ZHIJI_AI_API_KEY: 'test-key',
+      ZHIJI_AI_BASE_URL: `http://localhost:${address.port}`,
+      ZHIJI_AI_MODEL: 'test-model'
+    }
+  })
+
+  try {
+    const page = await electronApp.firstWindow()
+    await page.getByLabel('搜索论文').fill('Speculative Decoding DEL')
+    await page.getByRole('button', { name: '搜索论文' }).click()
+    await expect(page.getByRole('heading', { name: /DEL: Context-Aware Dynamic Exit Layer/ })).toBeVisible()
+    await page.getByRole('button', { name: '下载并阅读' }).click()
+    await expect(page.getByRole('button', { name: '中英对照' })).toHaveClass(/is-active/, { timeout: 15_000 })
+    await expect(page.locator('.paper-language.english')).toContainText('DEL dynamically selects the exit layer')
+    await expect(page.locator('.paper-language.chinese')).toContainText('DEL 会为自投机解码动态选择退出层', { timeout: 15_000 })
+    await expect(page.getByText('严谨学术译文已完成')).toBeVisible()
+
+    const source = (await page.evaluate(() => window.zhiji.listSources()))[0]
+    expect(source.title).toContain('DEL: Context-Aware')
+    const reading = await page.evaluate((sourceId) => window.zhiji.getPaperReading(sourceId), source.id)
+    expect(reading?.translationStatus).toBe('ready')
+    expect(reading?.completedBlocks).toBe(reading?.totalBlocks)
+
+    await page.getByRole('button', { name: '中文', exact: true }).click()
+    await expect(page.locator('.paper-language.chinese.single')).toContainText('动态选择退出层')
+    await page.getByRole('button', { name: '原 PDF' }).click()
+    await expect.poll(async () => page.evaluate(() => window.zhiji.browserState())).toMatchObject({
+      visible: true,
+      url: expect.stringContaining('zhiji-asset://source/')
+    })
+    await page.getByRole('button', { name: '中英对照' }).click()
+    await page.screenshot({ path: join(process.cwd(), 'test-results', 'paper-bilingual.png'), fullPage: true })
+  } finally {
+    await electronApp.close()
+    await new Promise<void>((resolve) => server.close(() => resolve()))
   }
 })

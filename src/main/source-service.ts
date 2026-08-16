@@ -16,7 +16,13 @@ import {
 import { once } from 'node:events'
 import { basename, extname, join, relative, resolve, sep } from 'node:path'
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs'
-import type { ImportResult, Source, SourceDetail, SourcePlatform } from '../shared/types'
+import type {
+  ImportResult,
+  PaperSearchResult,
+  Source,
+  SourceDetail,
+  SourcePlatform
+} from '../shared/types'
 import { ZhijiDatabase } from './database'
 import { OcrService } from './ocr'
 
@@ -837,23 +843,126 @@ export class SourceService {
     }
   }
 
+  async importPaperPdf(paper: PaperSearchResult, bytes: Uint8Array): Promise<ImportResult> {
+    const source = this.database.createSource({
+      kind: 'pdf',
+      platform: 'paper',
+      title: paper.title,
+      url: paper.landingUrl
+    })
+    const directory = this.sourceDirectory(source.id)
+    const pdfPath = join(directory, 'paper.pdf')
+    writeFileSync(pdfPath, bytes)
+
+    try {
+      const pages = await this.extractPdfPages(pdfPath)
+      const blocks = pages.flatMap((page) =>
+        this.splitPaperPage(page.text).map((english) => ({ pageNumber: page.pageNumber, english }))
+      )
+      if (!blocks.length) throw new Error('PDF 中没有可提取的文字；当前版本暂不支持纯扫描论文')
+
+      const text = pages
+        .map((page) => `[Page ${page.pageNumber}]\n${page.text}`)
+        .join('\n\n')
+      const html = `<article class="paper-document">${pages.map((page) =>
+        `<section class="paper-page" data-page="${page.pageNumber}"><p class="paper-page-number">Page ${page.pageNumber}</p>${this.textToHtml(page.text)}</section>`
+      ).join('')}</article>`
+      const textPath = join(directory, 'article.txt')
+      const articlePath = join(directory, 'article.html')
+      writeFileSync(textPath, text, 'utf8')
+      writeFileSync(articlePath, html, 'utf8')
+      this.database.updateSource(source.id, {
+        author: paper.authors.join(', ') || null,
+        publishedAt: paper.year ? `${paper.year}-01-01T00:00:00.000Z` : null,
+        archivedHtmlPath: articlePath,
+        textPath,
+        originalPath: pdfPath,
+        excerpt: paper.abstract?.replace(/\s+/g, ' ').slice(0, 360) ?? text.replace(/\s+/g, ' ').slice(0, 360),
+        wordCount: countWords(text),
+        status: 'ready',
+        content: text
+      })
+      this.database.savePaper({ sourceId: source.id, paper, blocks })
+      return { source: this.database.getSource(source.id) as Source }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      this.database.updateSource(source.id, { status: 'failed', error: message, originalPath: pdfPath })
+      return { source: this.database.getSource(source.id) as Source, warning: message }
+    }
+  }
+
   private async extractPdfText(filePath: string): Promise<string> {
+    const pages = await this.extractPdfPages(filePath)
+    return pages.map((page) => `第 ${page.pageNumber} 页\n${page.text}`).join('\n\n')
+  }
+
+  async extractPdfPages(filePath: string): Promise<Array<{ pageNumber: number; text: string }>> {
     const bytes = new Uint8Array(readFileSync(filePath))
     const task = getDocument({ data: bytes, disableFontFace: true, useSystemFonts: true })
     const pdf = await task.promise
-    const pages: string[] = []
-    for (let pageIndex = 1; pageIndex <= pdf.numPages; pageIndex += 1) {
-      const page = await pdf.getPage(pageIndex)
-      const content = await page.getTextContent()
-      const text = content.items
-        .map((item) => ('str' in item ? item.str : ''))
-        .join(' ')
-        .replace(/\s+/g, ' ')
-        .trim()
-      pages.push(`第 ${pageIndex} 页\n${text}`)
+    const pages: Array<{ pageNumber: number; text: string }> = []
+    try {
+      for (let pageIndex = 1; pageIndex <= pdf.numPages; pageIndex += 1) {
+        const page = await pdf.getPage(pageIndex)
+        const content = await page.getTextContent()
+        const lines: string[] = []
+        let line = ''
+        let y: number | null = null
+        const flush = (): void => {
+          const normalized = line.replace(/\s+/g, ' ').trim()
+          if (normalized) lines.push(normalized)
+          line = ''
+          y = null
+        }
+        for (const rawItem of content.items) {
+          if (!('str' in rawItem)) continue
+          const item = rawItem as { str: string; hasEOL?: boolean; transform?: number[] }
+          const value = item.str.replace(/\s+/g, ' ').trim()
+          const nextY = Array.isArray(item.transform) ? Number(item.transform[5]) : null
+          if (line && y !== null && nextY !== null && Math.abs(nextY - y) > 2.5) flush()
+          if (value) {
+            if (!line) line = value
+            else if (line.endsWith('-') || /^[,.;:!?%)\]}]/.test(value)) line += value
+            else line += ` ${value}`
+          }
+          if (nextY !== null && Number.isFinite(nextY)) y = nextY
+          if (item.hasEOL) flush()
+        }
+        flush()
+        const text = lines
+          .join('\n')
+          .replace(/([A-Za-z])-\n([a-z])/g, '$1-$2')
+          .replace(/\n{3,}/g, '\n\n')
+          .trim()
+        pages.push({ pageNumber: pageIndex, text })
+      }
+    } finally {
+      await task.destroy()
     }
-    await task.destroy()
-    return pages.join('\n\n')
+    return pages
+  }
+
+  private splitPaperPage(text: string, maximum = 3200): string[] {
+    const normalized = text.replace(/\r/g, '').trim()
+    if (!normalized) return []
+    const blocks: string[] = []
+    let cursor = 0
+    while (cursor < normalized.length) {
+      let end = Math.min(cursor + maximum, normalized.length)
+      if (end < normalized.length) {
+        const boundaries = [
+          normalized.lastIndexOf('\n', end),
+          normalized.lastIndexOf('. ', end),
+          normalized.lastIndexOf('; ', end)
+        ]
+        const boundary = Math.max(...boundaries)
+        if (boundary > cursor + Math.floor(maximum * 0.55)) end = boundary + 1
+      }
+      const block = normalized.slice(cursor, end).trim()
+      if (block) blocks.push(block)
+      cursor = end
+    }
+    return blocks
   }
 
   private async captureFullPage(contents: WebContents, screenshotPath: string): Promise<void> {

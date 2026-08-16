@@ -16,6 +16,7 @@ export const platformLabel = (platform: SourcePlatform): string =>
     wechat: '微信公众号',
     xiaohongshu: '小红书',
     douyin: '抖音',
+    paper: '学术论文',
     web: '网页',
     local: '本地文件'
   })[platform]

@@ -76,6 +76,10 @@ export class AiService {
     return { ...this.database.getSettings(), hasApiKey: this.keyStore.has() }
   }
 
+  hasApiKey(): boolean {
+    return this.keyStore.has()
+  }
+
   saveSettings(input: {
     baseUrl: string
     model: string
@@ -192,6 +196,31 @@ ${memoryContext}`
   cancelChat(conversationId: string): void {
     this.controllers.get(conversationId)?.abort()
     this.controllers.delete(conversationId)
+  }
+
+  async translateAcademicText(text: string): Promise<string> {
+    const input = text.trim()
+    if (!input) return ''
+    const completion = await this.client().chat.completions.create({
+      model: this.getSettings().model,
+      messages: [
+        {
+          role: 'system',
+          content: `你是严谨的英文学术论文译者。把给定论文原文完整翻译为简体中文，只输出译文。
+
+翻译要求：
+1. 不总结、不省略、不扩写，不改变作者结论的强弱和限定条件。
+2. 首次出现的关键术语使用“中文（English）”，后续可使用一致的中文译名；模型名、算法名和缩写保留原文。
+3. 数学公式、变量、代码、引用编号、图表编号、章节编号和专有名词保持准确。
+4. 保留原文的分段与标题层级；不要添加译者说明、Markdown 围栏或额外开场白。
+5. 原文存在提取噪声时，只做最小限度的断行修复；不猜测缺失内容。`
+        },
+        { role: 'user', content: input }
+      ]
+    })
+    const translated = completion.choices[0]?.message?.content?.trim()
+    if (!translated) throw new Error('AI 没有返回论文译文')
+    return translated
   }
 
   async createCardDraft(input: {
@@ -419,7 +448,7 @@ ${sourceContent}`
       updatedAt: new Date().toISOString(),
       drafts
     })
-    if (suggestedTitle && suggestedTitle !== source.title) {
+    if (source.platform !== 'paper' && suggestedTitle && suggestedTitle !== source.title) {
       this.database.updateSource(source.id, { title: suggestedTitle, content: source.content })
     }
     return result

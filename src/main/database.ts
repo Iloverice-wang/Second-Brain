@@ -8,6 +8,10 @@ import type {
   KnowledgeCard,
   KnowledgeCardDraft,
   KnowledgeCardSummary,
+  PaperReadingBlock,
+  PaperReadingData,
+  PaperSearchResult,
+  PaperTranslationStatus,
   ReviewItem,
   ReviewRating,
   SearchResult,
@@ -180,6 +184,39 @@ export class ZhijiDatabase {
         updated_at TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS paper_metadata (
+        source_id TEXT PRIMARY KEY REFERENCES sources(id) ON DELETE CASCADE,
+        provider TEXT NOT NULL CHECK (provider IN ('openalex', 'arxiv')),
+        provider_id TEXT NOT NULL UNIQUE,
+        authors_json TEXT NOT NULL DEFAULT '[]',
+        year INTEGER,
+        venue TEXT,
+        abstract TEXT,
+        landing_url TEXT NOT NULL,
+        pdf_url TEXT,
+        doi TEXT,
+        arxiv_id TEXT,
+        citation_count INTEGER NOT NULL DEFAULT 0,
+        translation_status TEXT NOT NULL DEFAULT 'idle'
+          CHECK (translation_status IN ('idle', 'waiting-ai', 'translating', 'ready', 'failed')),
+        translation_error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS paper_blocks (
+        source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+        block_index INTEGER NOT NULL,
+        page_number INTEGER NOT NULL,
+        english TEXT NOT NULL,
+        chinese TEXT,
+        status TEXT NOT NULL DEFAULT 'idle'
+          CHECK (status IN ('idle', 'translating', 'ready', 'failed')),
+        error TEXT,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY(source_id, block_index)
+      );
+
       CREATE TABLE IF NOT EXISTS inbox_items (
         id TEXT PRIMARY KEY,
         message_id TEXT UNIQUE,
@@ -235,6 +272,8 @@ export class ZhijiDatabase {
       CREATE INDEX IF NOT EXISTS idx_card_sources_card ON card_sources(card_id);
       CREATE INDEX IF NOT EXISTS idx_learning_cards_card ON learning_session_cards(card_id);
       CREATE INDEX IF NOT EXISTS idx_inbox_status_received ON inbox_items(status, received_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_paper_translation_status ON paper_metadata(translation_status, updated_at);
+      CREATE INDEX IF NOT EXISTS idx_paper_blocks_status ON paper_blocks(source_id, status, block_index);
     `)
 
     const defaults: Record<string, string> = {
@@ -365,6 +404,153 @@ export class ZhijiDatabase {
       )
 
     if (update.content !== undefined) this.indexSource(id, next.title, update.content)
+  }
+
+  savePaper(input: {
+    sourceId: string
+    paper: PaperSearchResult
+    blocks: Array<{ pageNumber: number; english: string }>
+  }): PaperReadingData {
+    const timestamp = now()
+    this.transaction(() => {
+      this.db.prepare(
+        `INSERT INTO paper_metadata(
+          source_id, provider, provider_id, authors_json, year, venue, abstract, landing_url,
+          pdf_url, doi, arxiv_id, citation_count, translation_status, translation_error,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle', NULL, ?, ?)`
+      ).run(
+        input.sourceId,
+        input.paper.provider,
+        input.paper.providerId,
+        JSON.stringify(input.paper.authors),
+        input.paper.year,
+        input.paper.venue,
+        input.paper.abstract,
+        input.paper.landingUrl,
+        input.paper.pdfUrl,
+        input.paper.doi,
+        input.paper.arxivId,
+        input.paper.citationCount,
+        timestamp,
+        timestamp
+      )
+      const insertBlock = this.db.prepare(
+        `INSERT INTO paper_blocks(
+          source_id, block_index, page_number, english, chinese, status, error, updated_at
+        ) VALUES (?, ?, ?, ?, NULL, 'idle', NULL, ?)`
+      )
+      input.blocks.forEach((block, index) => {
+        insertBlock.run(input.sourceId, index, block.pageNumber, block.english, timestamp)
+      })
+    })
+    return this.getPaperReading(input.sourceId) as PaperReadingData
+  }
+
+  findPaperSource(providerId: string, arxivId: string | null = null, doi: string | null = null): Source | null {
+    const row = this.db
+      .prepare(
+        `SELECT source_id FROM paper_metadata
+         WHERE provider_id = ?
+            OR (? IS NOT NULL AND arxiv_id = ?)
+            OR (? IS NOT NULL AND doi = ?)
+         LIMIT 1`
+      )
+      .get(providerId, arxivId, arxivId, doi, doi) as Row | undefined
+    return row ? this.getSource(stringValue(row.source_id)) : null
+  }
+
+  getPaperReading(sourceId: string): PaperReadingData | null {
+    const row = this.db.prepare(
+      `SELECT pm.*, s.title,
+        (SELECT COUNT(*) FROM paper_blocks pb WHERE pb.source_id = pm.source_id) AS total_blocks,
+        (SELECT COUNT(*) FROM paper_blocks pb WHERE pb.source_id = pm.source_id AND pb.status = 'ready') AS completed_blocks
+       FROM paper_metadata pm JOIN sources s ON s.id = pm.source_id
+       WHERE pm.source_id = ?`
+    ).get(sourceId) as Row | undefined
+    if (!row) return null
+    const blocks = this.db.prepare(
+      'SELECT * FROM paper_blocks WHERE source_id = ? ORDER BY block_index'
+    ).all(sourceId) as Row[]
+    return {
+      sourceId,
+      provider: stringValue(row.provider) as PaperReadingData['provider'],
+      providerId: stringValue(row.provider_id),
+      title: stringValue(row.title),
+      authors: parseJsonArray(row.authors_json),
+      year: row.year === null || row.year === undefined ? null : numberValue(row.year),
+      venue: nullableString(row.venue),
+      abstract: nullableString(row.abstract),
+      landingUrl: stringValue(row.landing_url),
+      pdfUrl: nullableString(row.pdf_url),
+      doi: nullableString(row.doi),
+      arxivId: nullableString(row.arxiv_id),
+      citationCount: numberValue(row.citation_count),
+      translationStatus: stringValue(row.translation_status) as PaperTranslationStatus,
+      translationError: nullableString(row.translation_error),
+      completedBlocks: numberValue(row.completed_blocks),
+      totalBlocks: numberValue(row.total_blocks),
+      blocks: blocks.map((block): PaperReadingBlock => ({
+        index: numberValue(block.block_index),
+        pageNumber: numberValue(block.page_number),
+        english: stringValue(block.english),
+        chinese: nullableString(block.chinese),
+        status: stringValue(block.status) as PaperReadingBlock['status'],
+        error: nullableString(block.error)
+      }))
+    }
+  }
+
+  listPapersNeedingTranslation(): string[] {
+    const rows = this.db.prepare(
+      "SELECT source_id FROM paper_metadata WHERE translation_status <> 'ready' ORDER BY updated_at"
+    ).all() as Row[]
+    return rows.map((row) => stringValue(row.source_id))
+  }
+
+  getPaperBlocksNeedingTranslation(sourceId: string): PaperReadingBlock[] {
+    return (this.getPaperReading(sourceId)?.blocks ?? []).filter((block) => block.status !== 'ready')
+  }
+
+  setPaperTranslationStatus(
+    sourceId: string,
+    status: PaperTranslationStatus,
+    error: string | null = null
+  ): void {
+    this.db.prepare(
+      'UPDATE paper_metadata SET translation_status = ?, translation_error = ?, updated_at = ? WHERE source_id = ?'
+    ).run(status, error, now(), sourceId)
+  }
+
+  setPaperBlockTranslation(input: {
+    sourceId: string
+    index: number
+    status: PaperReadingBlock['status']
+    chinese?: string | null
+    error?: string | null
+  }): void {
+    const current = this.db.prepare(
+      'SELECT chinese, error FROM paper_blocks WHERE source_id = ? AND block_index = ?'
+    ).get(input.sourceId, input.index) as Row | undefined
+    if (!current) throw new Error('论文翻译段落不存在')
+    this.db.prepare(
+      `UPDATE paper_blocks SET chinese = ?, status = ?, error = ?, updated_at = ?
+       WHERE source_id = ? AND block_index = ?`
+    ).run(
+      input.chinese === undefined ? nullableString(current.chinese) : input.chinese,
+      input.status,
+      input.error === undefined ? nullableString(current.error) : input.error,
+      now(),
+      input.sourceId,
+      input.index
+    )
+  }
+
+  resetFailedPaperBlocks(sourceId: string): void {
+    this.db.prepare(
+      "UPDATE paper_blocks SET status = 'idle', error = NULL, updated_at = ? WHERE source_id = ? AND status = 'failed'"
+    ).run(now(), sourceId)
+    this.setPaperTranslationStatus(sourceId, 'idle')
   }
 
   getSourceAnalysis(sourceId: string): SourceKnowledgeDrafts {
