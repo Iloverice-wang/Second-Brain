@@ -189,6 +189,7 @@ export interface ChatMessage {
   id: string
   role: 'user' | 'assistant'
   content: string
+  quotedText?: string | null
   citations?: Array<{
     type: 'current-source' | 'memory' | 'model'
     label: string

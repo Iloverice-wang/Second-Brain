@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react'
 import {
   ArrowLeft,
   ArrowRight,
+  Bold,
   BookOpen,
   Check,
   CheckCircle2,
@@ -10,11 +11,13 @@ import {
   Circle,
   ExternalLink,
   FileDown,
+  GripVertical,
   Highlighter,
   Link2,
   Languages,
   LoaderCircle,
   MessageCircleQuestion,
+  MessageSquareText,
   PanelLeftClose,
   PanelLeftOpen,
   PanelRightClose,
@@ -25,6 +28,8 @@ import {
   Send,
   Sparkles,
   StopCircle,
+  Underline,
+  Eraser,
   X
 } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
@@ -77,6 +82,11 @@ interface CompletionCandidate {
 type ReadingViewMode = 'original' | 'reader' | 'chinese'
 
 const implicitSelectionQuestion = '请解释这段引用，帮助我理解。'
+const defaultAiPaneWidth = 378
+const minimumAiPaneWidth = 280
+const maximumAiPaneWidth = 720
+const minimumSourcePaneWidth = 520
+const aiPaneWidthStorageKey = 'zhiji:learning-ai-pane-width'
 
 const escapePaperText = (value: string): string => value
   .replaceAll('&', '&amp;')
@@ -322,13 +332,59 @@ interface ReaderSelectionSnapshot {
   suffix: string
 }
 
+type PaperAnnotationKind = 'highlight-yellow' | 'highlight-green' | 'underline-red' | 'bold' | 'note'
+
+interface PaperAnnotation {
+  id: string
+  kind: PaperAnnotationKind
+  quote: string
+  snapshot: ReaderSelectionSnapshot
+  blockIndex: number | null
+  note: string | null
+  createdAt: string
+}
+
+interface HighlightRegistryLike {
+  set(name: string, highlight: unknown): void
+  delete(name: string): void
+}
+
+interface HighlightConstructorLike {
+  new (...ranges: Range[]): unknown
+}
+
+const paperAnnotationStorageKey = (sourceId: string): string => `zhiji:paper-annotations:${sourceId}`
+
+const loadPaperAnnotations = (sourceId: string): PaperAnnotation[] => {
+  try {
+    const stored = window.localStorage.getItem(paperAnnotationStorageKey(sourceId))
+    if (!stored) return []
+    const parsed = JSON.parse(stored) as unknown
+    if (!Array.isArray(parsed)) return []
+    return parsed.filter((value): value is PaperAnnotation => {
+      if (!value || typeof value !== 'object') return false
+      const annotation = value as Partial<PaperAnnotation>
+      return typeof annotation.id === 'string'
+        && typeof annotation.kind === 'string'
+        && typeof annotation.quote === 'string'
+        && Boolean(annotation.snapshot)
+    })
+  } catch {
+    return []
+  }
+}
+
 interface ReaderTextIndex {
   text: string
   nodes: Array<{ node: Text; start: number; end: number }>
 }
 
 const readerTextIndex = (root: HTMLElement): ReaderTextIndex => {
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode: (node) => node.parentElement?.closest('[data-reader-exclude]')
+      ? NodeFilter.FILTER_REJECT
+      : NodeFilter.FILTER_ACCEPT
+  })
   const nodes: ReaderTextIndex['nodes'] = []
   let text = ''
   let current = walker.nextNode()
@@ -523,6 +579,13 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
   const [viewMode, setViewMode] = useState<ReadingViewMode>('reader')
   const [memoryPaneCollapsed, setMemoryPaneCollapsed] = useState(false)
   const [aiPaneCollapsed, setAiPaneCollapsed] = useState(false)
+  const [aiPaneWidth, setAiPaneWidth] = useState(() => {
+    const stored = Number(window.localStorage.getItem(aiPaneWidthStorageKey))
+    return Number.isFinite(stored)
+      ? Math.min(maximumAiPaneWidth, Math.max(minimumAiPaneWidth, stored))
+      : defaultAiPaneWidth
+  })
+  const [aiPaneResizing, setAiPaneResizing] = useState(false)
   const [browserState, setBrowserState] = useState<BrowserState>(emptyBrowserState)
   const [archiving, setArchiving] = useState(false)
   const [selectedCard, setSelectedCard] = useState<KnowledgeCard | null>(null)
@@ -546,6 +609,11 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
   const [organizeError, setOrganizeError] = useState<string | null>(null)
   const [sourceAnalysis, setSourceAnalysis] = useState<SourceKnowledgeDrafts | null>(null)
   const [paperReading, setPaperReading] = useState<PaperReadingData | null>(null)
+  const [paperAnnotations, setPaperAnnotations] = useState<PaperAnnotation[]>([])
+  const [annotationNoteOpen, setAnnotationNoteOpen] = useState(false)
+  const [annotationNote, setAnnotationNote] = useState('')
+  const workspaceRef = useRef<HTMLDivElement>(null)
+  const sourceStageRef = useRef<HTMLElement>(null)
   const browserHostRef = useRef<HTMLDivElement>(null)
   const readerRef = useRef<HTMLDivElement>(null)
   const readerSelectionRef = useRef('')
@@ -675,6 +743,20 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
   }, [loadSource, notify])
 
   useEffect(() => {
+    window.localStorage.setItem(aiPaneWidthStorageKey, String(Math.round(aiPaneWidth)))
+  }, [aiPaneWidth])
+
+  useEffect(() => {
+    if (!source || source.platform !== 'paper') {
+      setPaperAnnotations([])
+      return
+    }
+    setPaperAnnotations(loadPaperAnnotations(source.id))
+    setAnnotationNoteOpen(false)
+    setAnnotationNote('')
+  }, [source?.id, source?.platform])
+
+  useEffect(() => {
     if (!source || source.platform !== 'paper') {
       setPaperReading(null)
       return
@@ -712,6 +794,30 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
   useLayoutEffect(() => {
     restoreLockedReaderSelection()
   })
+
+  useLayoutEffect(() => {
+    const root = readerRef.current
+    const registry = (globalThis.CSS as unknown as { highlights?: HighlightRegistryLike } | undefined)?.highlights
+    const HighlightClass = (window as unknown as { Highlight?: HighlightConstructorLike }).Highlight
+    const names: Record<PaperAnnotationKind, string> = {
+      'highlight-yellow': 'zhiji-paper-yellow',
+      'highlight-green': 'zhiji-paper-green',
+      'underline-red': 'zhiji-paper-red-underline',
+      bold: 'zhiji-paper-bold',
+      note: 'zhiji-paper-note'
+    }
+    const allNames = Object.values(names)
+    allNames.forEach((name) => registry?.delete(name))
+    if (!root || viewMode !== 'chinese' || !registry || !HighlightClass) return
+    const grouped = new Map<PaperAnnotationKind, Range[]>()
+    for (const annotation of paperAnnotations) {
+      const range = restoreReaderRange(root, annotation.snapshot)
+      if (!range) continue
+      grouped.set(annotation.kind, [...(grouped.get(annotation.kind) ?? []), range])
+    }
+    for (const [kind, ranges] of grouped) registry.set(names[kind], new HighlightClass(...ranges))
+    return () => allNames.forEach((name) => registry.delete(name))
+  }, [paperAnnotations, paperReading, viewMode])
 
   useEffect(() => {
     let frame = 0
@@ -959,8 +1065,102 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     }
   }
 
+  const availableAiPaneWidth = (): number => {
+    const workspace = workspaceRef.current?.getBoundingClientRect()
+    const stage = sourceStageRef.current?.getBoundingClientRect()
+    if (!workspace || !stage) return maximumAiPaneWidth
+    return Math.max(minimumAiPaneWidth, Math.min(maximumAiPaneWidth, workspace.right - stage.left - minimumSourcePaneWidth))
+  }
+
+  const resizeAiPaneBy = (delta: number): void => {
+    setAiPaneWidth((current) => Math.min(availableAiPaneWidth(), Math.max(minimumAiPaneWidth, current + delta)))
+  }
+
+  const moveAiPaneDivider = (event: ReactPointerEvent<HTMLDivElement>): void => {
+    if (!event.currentTarget.hasPointerCapture(event.pointerId)) return
+    const workspace = workspaceRef.current?.getBoundingClientRect()
+    if (!workspace) return
+    const width = workspace.right - event.clientX
+    setAiPaneWidth(Math.min(availableAiPaneWidth(), Math.max(minimumAiPaneWidth, width)))
+  }
+
+  const finishAiPaneResize = (event: ReactPointerEvent<HTMLDivElement>): void => {
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId)
+    setAiPaneResizing(false)
+  }
+
+  const updatePaperAnnotations = (next: PaperAnnotation[]): void => {
+    if (!source || source.platform !== 'paper') return
+    setPaperAnnotations(next)
+    window.localStorage.setItem(paperAnnotationStorageKey(source.id), JSON.stringify(next))
+  }
+
+  const currentPaperAnnotationSelection = (): { snapshot: ReaderSelectionSnapshot; quote: string; blockIndex: number | null } | null => {
+    const root = readerRef.current
+    const snapshot = readerSelectionSnapshotRef.current
+    const quote = readerSelectionRef.current || selectedTextInside(root)
+    if (!root || !snapshot || !quote) {
+      notify('先在中文译文中选中一段文字', 'neutral')
+      return null
+    }
+    const range = restoreReaderRange(root, snapshot)
+    const startElement = range?.startContainer instanceof Element
+      ? range.startContainer
+      : range?.startContainer.parentElement
+    const block = startElement?.closest<HTMLElement>('[data-block-index]')
+    const parsedBlockIndex = block?.dataset.blockIndex ? Number(block.dataset.blockIndex) : null
+    return {
+      snapshot,
+      quote,
+      blockIndex: parsedBlockIndex !== null && Number.isFinite(parsedBlockIndex) ? parsedBlockIndex : null
+    }
+  }
+
+  const finishPaperAnnotation = (): void => {
+    readerSelectionRef.current = ''
+    readerSelectionLockedRef.current = false
+    readerSelectionSnapshotRef.current = null
+    window.getSelection()?.removeAllRanges()
+    flushDeferredReaderUpdates()
+  }
+
+  const addPaperAnnotation = (kind: PaperAnnotationKind, note: string | null = null): void => {
+    const selection = currentPaperAnnotationSelection()
+    if (!selection) return
+    const annotation: PaperAnnotation = {
+      id: crypto.randomUUID(),
+      kind,
+      quote: selection.quote,
+      snapshot: selection.snapshot,
+      blockIndex: selection.blockIndex,
+      note: note?.trim() || null,
+      createdAt: new Date().toISOString()
+    }
+    updatePaperAnnotations([...paperAnnotations, annotation])
+    setAnnotationNoteOpen(false)
+    setAnnotationNote('')
+    finishPaperAnnotation()
+    notify(kind === 'note' ? '批注已保存到本地' : '标注已保存到本地', 'success')
+  }
+
+  const clearPaperAnnotationsInSelection = (): void => {
+    const selection = currentPaperAnnotationSelection()
+    if (!selection) return
+    const next = paperAnnotations.filter((annotation) => (
+      annotation.snapshot.end <= selection.snapshot.start || annotation.snapshot.start >= selection.snapshot.end
+    ))
+    updatePaperAnnotations(next)
+    finishPaperAnnotation()
+    notify(next.length === paperAnnotations.length ? '选中范围没有已保存的标注' : '已清除选中范围的标注', 'success')
+  }
+
+  const removePaperAnnotation = (annotationId: string): void => {
+    updatePaperAnnotations(paperAnnotations.filter((annotation) => annotation.id !== annotationId))
+  }
+
   const beginReaderSelection = (event: ReactPointerEvent<HTMLDivElement>): void => {
     if (event.button !== 0) return
+    if (event.target instanceof Element && event.target.closest('[data-selection-action]')) return
     readerSelectionRef.current = ''
     readerSelectionLockedRef.current = false
     readerSelectionSnapshotRef.current = null
@@ -985,6 +1185,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
   }
 
   const finishReaderSelection = (event: ReactPointerEvent<HTMLDivElement>): void => {
+    if (event.target instanceof Element && event.target.closest('[data-selection-action]')) return
     const start = readerSelectionStartRef.current
     const end = textBoundaryAtPoint(event.clientX, event.clientY, readerRef.current)
     const coordinateRange = start && end ? rangeBetween(start, end) : null
@@ -1050,6 +1251,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
       id: crypto.randomUUID(),
       role: 'user',
       content: effectiveQuestion,
+      quotedText: quotedText || null,
       createdAt
     }
     const assistantMessage: ChatMessage = {
@@ -1237,7 +1439,11 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
   }
 
   return (
-    <div className={workspaceClassName}>
+    <div
+      ref={workspaceRef}
+      className={workspaceClassName}
+      style={{ '--ai-pane-width': `${aiPaneWidth}px` } as CSSProperties}
+    >
       <aside className={`memory-context-pane${memoryPaneCollapsed ? ' is-collapsed' : ''}`}>
         {memoryPaneCollapsed ? (
           <button
@@ -1302,7 +1508,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
         )}
       </aside>
 
-      <section className="source-stage">
+      <section ref={sourceStageRef} className="source-stage">
         <header className="source-toolbar">
           {source.platform === 'paper' ? <div /> : (
             <div className="browser-controls">
@@ -1412,6 +1618,36 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
                       <h1>{paperReading.title}</h1>
                       <span>{paperReading.authors.join(' · ')}</span>
                     </header>
+                    <div className="paper-annotation-toolbar" data-selection-action data-reader-exclude>
+                      <span className="paper-annotation-label"><Highlighter size={14} /> 标注</span>
+                      <div className="paper-annotation-actions">
+                        <button type="button" className="annotation-yellow" title="黄色高亮" aria-label="黄色高亮选中文字" onClick={() => addPaperAnnotation('highlight-yellow')}><span />黄</button>
+                        <button type="button" className="annotation-green" title="绿色高亮" aria-label="绿色高亮选中文字" onClick={() => addPaperAnnotation('highlight-green')}><span />绿</button>
+                        <button type="button" className="annotation-red" title="红色下划线" aria-label="给选中文字加红色下划线" onClick={() => addPaperAnnotation('underline-red')}><Underline size={13} />红线</button>
+                        <button type="button" title="加粗" aria-label="加粗选中文字" onClick={() => addPaperAnnotation('bold')}><Bold size={13} />加粗</button>
+                        <button type="button" className={annotationNoteOpen ? 'is-active' : ''} title="添加文字批注" aria-label="给选中文字添加批注" onClick={() => setAnnotationNoteOpen((current) => !current)}><MessageSquareText size={13} />批注</button>
+                        <button type="button" title="清除选中范围的标注" aria-label="清除选中范围的标注" onClick={clearPaperAnnotationsInSelection}><Eraser size={13} />清除</button>
+                      </div>
+                      {annotationNoteOpen ? (
+                        <div className="paper-annotation-note-editor">
+                          <input
+                            autoFocus
+                            value={annotationNote}
+                            onChange={(event) => setAnnotationNote(event.target.value)}
+                            onKeyDown={(event) => {
+                              if (event.key === 'Enter' && annotationNote.trim()) addPaperAnnotation('note', annotationNote)
+                              if (event.key === 'Escape') {
+                                setAnnotationNoteOpen(false)
+                                setAnnotationNote('')
+                              }
+                            }}
+                            placeholder="写下你的理解…"
+                            aria-label="批注文字"
+                          />
+                          <button type="button" className="button ghost compact" onClick={() => addPaperAnnotation('note', annotationNote)} disabled={!annotationNote.trim()}>保存批注</button>
+                        </div>
+                      ) : null}
+                    </div>
                     {paperReading.translationStatus !== 'ready' ? (
                       <div className={`paper-translation-banner structured ${paperReading.translationStatus}`}>
                         <span className="paper-translation-symbol"><Languages size={17} /></span>
@@ -1447,7 +1683,12 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
                             const block = item.block
                             if (!block) return null
                             return (
-                              <section key={item.key} className={`paper-translated-paragraph ${block.status}`} data-page={block.pageNumber}>
+                              <section
+                                key={item.key}
+                                className={`paper-translated-paragraph ${block.status}`}
+                                data-page={block.pageNumber}
+                                data-block-index={block.index}
+                              >
                                 {block.chineseHtml ? (
                                   <div dangerouslySetInnerHTML={{ __html: block.chineseHtml }} />
                                 ) : (
@@ -1456,9 +1697,16 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
                                       ? `第 ${block.index + 1} 段暂未译出，请在上方继续翻译。`
                                       : block.status === 'translating'
                                         ? <><LoaderCircle className="spin" size={15} /> 正在翻译第 {block.index + 1} 段…</>
-                                        : `第 ${block.index + 1} 段等待翻译…`}
+                                    : `第 ${block.index + 1} 段等待翻译…`}
                                   </div>
                                 )}
+                                {paperAnnotations.filter((annotation) => annotation.kind === 'note' && annotation.blockIndex === block.index).map((annotation) => (
+                                  <aside key={annotation.id} className="paper-inline-note" data-selection-action data-reader-exclude>
+                                    <MessageSquareText size={13} />
+                                    <span><q>{annotation.quote}</q><strong>{annotation.note}</strong></span>
+                                    <button type="button" aria-label="删除这条批注" title="删除批注" onClick={() => removePaperAnnotation(annotation.id)}><X size={12} /></button>
+                                  </aside>
+                                ))}
                               </section>
                             )
                           })}
@@ -1630,6 +1878,39 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
       </section>
 
       <aside className={`ai-pane${aiPaneCollapsed ? ' is-collapsed' : ''}`}>
+        {!aiPaneCollapsed ? (
+          <div
+            className={`ai-pane-resizer${aiPaneResizing ? ' is-resizing' : ''}`}
+            role="separator"
+            aria-label="调整阅读区和陪读 AI 宽度"
+            aria-orientation="vertical"
+            aria-valuemin={minimumAiPaneWidth}
+            aria-valuemax={Math.round(availableAiPaneWidth())}
+            aria-valuenow={Math.round(aiPaneWidth)}
+            tabIndex={0}
+            title="拖动调整阅读区和陪读 AI 宽度"
+            onPointerDown={(event) => {
+              event.preventDefault()
+              event.currentTarget.setPointerCapture(event.pointerId)
+              setAiPaneResizing(true)
+            }}
+            onPointerMove={moveAiPaneDivider}
+            onPointerUp={finishAiPaneResize}
+            onPointerCancel={finishAiPaneResize}
+            onKeyDown={(event) => {
+              if (event.key === 'ArrowLeft') {
+                event.preventDefault()
+                resizeAiPaneBy(24)
+              }
+              if (event.key === 'ArrowRight') {
+                event.preventDefault()
+                resizeAiPaneBy(-24)
+              }
+            }}
+          >
+            <GripVertical size={14} />
+          </div>
+        ) : null}
         {aiPaneCollapsed ? (
           <button
             type="button"
@@ -1744,7 +2025,15 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
                       ) : null}
                     </div>
                   ) : (
-                    <p>{message.content}</p>
+                    <div className="user-message-body">
+                      {message.quotedText ? (
+                        <blockquote className="chat-quoted-source">
+                          <Highlighter size={13} />
+                          <span>{message.quotedText}</span>
+                        </blockquote>
+                      ) : null}
+                      <p>{message.content}</p>
+                    </div>
                   )}
                 </div>
               ))}

@@ -1610,20 +1610,20 @@ kbd {
   display: grid;
   width: 100%;
   height: 100%;
-  grid-template-columns: 226px minmax(460px, 1fr) 378px;
+  grid-template-columns: 226px minmax(520px, 1fr) var(--ai-pane-width, 378px);
   background: var(--surface);
 }
 
 .learning-workspace.is-memory-collapsed {
-  grid-template-columns: 48px minmax(460px, 1fr) 378px;
+  grid-template-columns: 48px minmax(520px, 1fr) var(--ai-pane-width, 378px);
 }
 
 .learning-workspace.is-ai-collapsed {
-  grid-template-columns: 226px minmax(460px, 1fr) 48px;
+  grid-template-columns: 226px minmax(520px, 1fr) 48px;
 }
 
 .learning-workspace.is-memory-collapsed.is-ai-collapsed {
-  grid-template-columns: 48px minmax(460px, 1fr) 48px;
+  grid-template-columns: 48px minmax(520px, 1fr) 48px;
 }
 
 .memory-context-pane,
@@ -2226,10 +2226,134 @@ kbd {
   line-height: 1.65;
 }
 
+.paper-annotation-toolbar {
+  position: sticky;
+  z-index: 10;
+  top: 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 0 0;
+  padding: 7px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-raised);
+}
+
+.paper-annotation-label,
+.paper-annotation-actions,
+.paper-annotation-actions button {
+  display: flex;
+  align-items: center;
+}
+
+.paper-annotation-label {
+  gap: 5px;
+  padding: 0 4px;
+  color: var(--ink-muted);
+  font-size: 9px;
+  font-weight: 680;
+  white-space: nowrap;
+}
+
+.paper-annotation-actions {
+  gap: 4px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.paper-annotation-actions button {
+  min-height: 27px;
+  gap: 4px;
+  padding: 4px 7px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  color: var(--ink-muted);
+  background: transparent;
+  font-size: 9px;
+}
+
+.paper-annotation-actions button:hover,
+.paper-annotation-actions button.is-active {
+  color: var(--ink-strong);
+  border-color: var(--line);
+  background: var(--canvas-deep);
+}
+
+.paper-annotation-actions button:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  outline-offset: 1px;
+}
+
+.paper-annotation-actions button > span {
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+}
+
+.paper-annotation-actions .annotation-yellow > span {
+  background: oklch(88% 0.105 88);
+}
+
+.paper-annotation-actions .annotation-green > span {
+  background: oklch(83% 0.085 151);
+}
+
+.paper-annotation-actions .annotation-red svg {
+  color: oklch(53% 0.15 29);
+}
+
+.paper-annotation-note-editor {
+  display: flex;
+  min-width: 230px;
+  flex: 1;
+  gap: 6px;
+}
+
+.paper-annotation-note-editor input {
+  min-width: 120px;
+  flex: 1;
+  padding: 6px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  color: var(--ink);
+  background: var(--surface);
+  font-size: 10px;
+}
+
+.paper-annotation-note-editor input:focus {
+  border-color: var(--accent);
+  outline: 2px solid color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
+::highlight(zhiji-paper-yellow) {
+  background-color: oklch(88% 0.105 88 / 0.72);
+}
+
+::highlight(zhiji-paper-green) {
+  background-color: oklch(83% 0.085 151 / 0.62);
+}
+
+::highlight(zhiji-paper-red-underline) {
+  text-decoration: underline 2px oklch(53% 0.15 29);
+  text-underline-offset: 3px;
+}
+
+::highlight(zhiji-paper-bold) {
+  color: var(--ink-strong);
+  text-shadow: 0.24px 0 currentcolor, -0.24px 0 currentcolor;
+}
+
+::highlight(zhiji-paper-note) {
+  background-color: oklch(91% 0.06 69 / 0.64);
+  text-decoration: underline dotted 1px oklch(60% 0.095 63);
+  text-underline-offset: 4px;
+}
+
 .paper-translation-banner.structured {
   position: sticky;
   z-index: 8;
-  top: 12px;
+  top: 52px;
   margin: 16px 0 4px;
   padding: 10px 12px;
   border: 1px solid var(--line);
@@ -2286,6 +2410,64 @@ kbd {
 .paper-translated-paragraph p {
   margin: 0;
   text-indent: 2em;
+}
+
+.paper-inline-note {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) 22px;
+  align-items: start;
+  gap: 7px;
+  margin: 10px 0 0 2em;
+  padding: 8px 9px;
+  border: 1px solid oklch(84% 0.04 68);
+  border-radius: 7px;
+  color: var(--ink-muted);
+  background: var(--memory-soft);
+  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', system-ui, sans-serif;
+  font-size: 10px;
+  line-height: 1.55;
+  text-align: left;
+}
+
+.paper-inline-note > svg {
+  margin-top: 2px;
+  color: var(--memory);
+}
+
+.paper-inline-note > span {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.paper-inline-note q {
+  overflow: hidden;
+  color: var(--ink-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.paper-inline-note strong {
+  color: var(--ink-strong);
+  font-weight: 560;
+}
+
+.paper-inline-note button {
+  display: grid;
+  width: 21px;
+  height: 21px;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  color: var(--ink-muted);
+  background: transparent;
+}
+
+.paper-inline-note button:hover {
+  color: var(--danger);
+  background: var(--surface-raised);
 }
 
 .paper-visual-figure {
@@ -2712,7 +2894,53 @@ kbd {
 }
 
 .ai-pane {
+  position: relative;
   border-left: 1px solid var(--line);
+}
+
+.ai-pane-resizer {
+  position: absolute;
+  z-index: 20;
+  top: 0;
+  bottom: 0;
+  left: -6px;
+  display: flex;
+  width: 12px;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink-faint);
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.ai-pane-resizer::before {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 5px;
+  width: 1px;
+  background: var(--line);
+  content: '';
+}
+
+.ai-pane-resizer svg {
+  position: relative;
+  padding: 2px 0;
+  border-radius: 4px;
+  background: var(--surface-raised);
+}
+
+.ai-pane-resizer:hover,
+.ai-pane-resizer:focus-visible,
+.ai-pane-resizer.is-resizing {
+  color: var(--accent-hover);
+  outline: none;
+}
+
+.ai-pane-resizer:hover::before,
+.ai-pane-resizer:focus-visible::before,
+.ai-pane-resizer.is-resizing::before {
+  background: var(--accent);
 }
 
 .ai-pane-header {
@@ -2812,15 +3040,40 @@ kbd {
   justify-content: flex-end;
 }
 
-.chat-message.user > p {
+.user-message-body {
   max-width: 82%;
-  margin: 0;
   padding: 9px 11px;
   border-radius: 11px 11px 3px 11px;
   color: var(--ink-strong);
   background: var(--accent-soft);
   font-size: 12px;
   line-height: 1.65;
+}
+
+.user-message-body > p {
+  margin: 0;
+}
+
+.chat-quoted-source {
+  display: grid;
+  max-height: 118px;
+  grid-template-columns: 15px minmax(0, 1fr);
+  gap: 7px;
+  overflow: auto;
+  margin: 0 0 8px;
+  padding: 7px 8px;
+  border: 1px solid oklch(82% 0.045 69);
+  border-radius: 7px;
+  color: oklch(40% 0.035 65);
+  background: var(--memory-soft);
+  font-size: 10px;
+  line-height: 1.58;
+  text-align: left;
+}
+
+.chat-quoted-source svg {
+  margin-top: 2px;
+  color: var(--memory);
 }
 
 .assistant-message-body {
@@ -3598,19 +3851,19 @@ kbd {
 
 @media (max-width: 1260px) {
   .learning-workspace {
-    grid-template-columns: 190px minmax(420px, 1fr) 330px;
+    grid-template-columns: 190px minmax(520px, 1fr) var(--ai-pane-width, 330px);
   }
 
   .learning-workspace.is-memory-collapsed {
-    grid-template-columns: 48px minmax(420px, 1fr) 330px;
+    grid-template-columns: 48px minmax(520px, 1fr) var(--ai-pane-width, 330px);
   }
 
   .learning-workspace.is-ai-collapsed {
-    grid-template-columns: 190px minmax(420px, 1fr) 48px;
+    grid-template-columns: 190px minmax(520px, 1fr) 48px;
   }
 
   .learning-workspace.is-memory-collapsed.is-ai-collapsed {
-    grid-template-columns: 48px minmax(420px, 1fr) 48px;
+    grid-template-columns: 48px minmax(520px, 1fr) 48px;
   }
 
   .source-toolbar {
@@ -3637,19 +3890,19 @@ kbd {
   }
 
   .learning-workspace {
-    grid-template-columns: 160px minmax(390px, 1fr) 310px;
+    grid-template-columns: 160px minmax(520px, 1fr) var(--ai-pane-width, 310px);
   }
 
   .learning-workspace.is-memory-collapsed {
-    grid-template-columns: 48px minmax(390px, 1fr) 310px;
+    grid-template-columns: 48px minmax(520px, 1fr) var(--ai-pane-width, 310px);
   }
 
   .learning-workspace.is-ai-collapsed {
-    grid-template-columns: 160px minmax(390px, 1fr) 48px;
+    grid-template-columns: 160px minmax(520px, 1fr) 48px;
   }
 
   .learning-workspace.is-memory-collapsed.is-ai-collapsed {
-    grid-template-columns: 48px minmax(390px, 1fr) 48px;
+    grid-template-columns: 48px minmax(520px, 1fr) 48px;
   }
 
   .capture-strip {

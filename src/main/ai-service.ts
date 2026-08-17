@@ -509,13 +509,10 @@ ${memoryContext}`
       index: paragraph.index,
       text: protectedByIndex.get(paragraph.index)?.text ?? paragraph.text
     }))
-    const completion = await this.client().chat.completions.create({
-      model: this.getSettings().model,
-      response_format: { type: 'json_object' },
-      messages: [
-        {
-          role: 'system',
-          content: `你是计算机科学与人工智能领域的专业学术译者。输入是从英文学术论文中精确筛选出的“正文段落”，标题、作者、章节标题、图表、公式、脚注和参考文献不会交给你。请逐段翻译为准确、自然、严谨的简体中文。
+    const messages = [
+      {
+        role: 'system' as const,
+        content: `你是计算机科学与人工智能领域的专业学术译者。输入是从英文学术论文中精确筛选出的“正文段落”，标题、作者、章节标题、图表、公式、脚注和参考文献不会交给你。请逐段翻译为准确、自然、严谨的简体中文。
 
 必须遵守：
 1. 不总结、不省略、不扩写，不改变论断强弱、条件、因果关系或实验结论。
@@ -527,35 +524,62 @@ ${memoryContext}`
 
 只输出以下 JSON：
 {"translations":[{"index":0,"chinese":"对应的中文正文"}]}`
-        },
-        { role: 'user', content: JSON.stringify({ paragraphs: protectedParagraphs }) }
-      ]
-    })
-    const content = completion.choices[0]?.message?.content?.trim()
-    if (!content) throw new Error('AI 没有返回论文译文')
-    let payload: { translations?: unknown }
-    try {
-      payload = JSON.parse(content) as { translations?: unknown }
-    } catch {
-      throw new Error('AI 返回的论文译文格式不正确')
+      },
+      { role: 'user' as const, content: JSON.stringify({ paragraphs: protectedParagraphs }) }
+    ]
+    let lastError: Error = new Error('AI 返回的论文译文格式不正确')
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        const completion = await this.client().chat.completions.create({
+          model: this.getSettings().model,
+          response_format: { type: 'json_object' },
+          messages
+        })
+        const content = completion.choices[0]?.message?.content?.trim()
+        if (!content) throw new Error('AI 没有返回论文译文')
+        const withoutFence = content
+          .replace(/^\s*```(?:json)?\s*/iu, '')
+          .replace(/\s*```\s*$/u, '')
+          .trim()
+        const firstBrace = withoutFence.indexOf('{')
+        const lastBrace = withoutFence.lastIndexOf('}')
+        const candidates = [withoutFence]
+        if (firstBrace >= 0 && lastBrace > firstBrace) candidates.push(withoutFence.slice(firstBrace, lastBrace + 1))
+        let payload: { translations?: unknown } | null = null
+        for (const candidate of [...new Set(candidates)]) {
+          try {
+            payload = JSON.parse(candidate) as { translations?: unknown }
+            break
+          } catch {
+            // Try the next normalized representation before asking the model again.
+          }
+        }
+        if (!payload && paragraphs.length === 1 && !withoutFence.startsWith('{') && !withoutFence.startsWith('[')) {
+          payload = { translations: [{ index: paragraphs[0].index, chinese: withoutFence }] }
+        }
+        if (!payload) throw new Error('AI 返回的论文译文格式不正确')
+        if (!Array.isArray(payload.translations)) throw new Error('AI 返回的论文译文缺少段落列表')
+        const translations = payload.translations.flatMap((value): Array<{ index: number; chinese: string }> => {
+          if (!value || typeof value !== 'object') return []
+          const entry = value as { index?: unknown; chinese?: unknown }
+          if (!Number.isInteger(entry.index) || typeof entry.chinese !== 'string' || !entry.chinese.trim()) return []
+          const index = Number(entry.index)
+          const protectedParagraph = protectedByIndex.get(index)
+          const chinese = protectedParagraph
+            ? restoreAcademicCitations(entry.chinese.trim(), protectedParagraph.citations)
+            : entry.chinese.trim()
+          return [{ index, chinese }]
+        })
+        const expected = new Set(paragraphs.map((paragraph) => paragraph.index))
+        if (translations.length !== expected.size || translations.some((entry) => !expected.has(entry.index))) {
+          throw new Error('AI 没有完整返回所有论文段落')
+        }
+        return translations
+      } catch (error) {
+        lastError = error instanceof Error ? error : new Error(String(error))
+      }
     }
-    if (!Array.isArray(payload.translations)) throw new Error('AI 返回的论文译文缺少段落列表')
-    const translations = payload.translations.flatMap((value): Array<{ index: number; chinese: string }> => {
-      if (!value || typeof value !== 'object') return []
-      const entry = value as { index?: unknown; chinese?: unknown }
-      if (!Number.isInteger(entry.index) || typeof entry.chinese !== 'string' || !entry.chinese.trim()) return []
-      const index = Number(entry.index)
-      const protectedParagraph = protectedByIndex.get(index)
-      const chinese = protectedParagraph
-        ? restoreAcademicCitations(entry.chinese.trim(), protectedParagraph.citations)
-        : entry.chinese.trim()
-      return [{ index, chinese }]
-    })
-    const expected = new Set(paragraphs.map((paragraph) => paragraph.index))
-    if (translations.length !== expected.size || translations.some((entry) => !expected.has(entry.index))) {
-      throw new Error('AI 没有完整返回所有论文段落')
-    }
-    return translations
+    throw new Error(`${lastError.message}，已自动重试 3 次`)
   }
 
   async createCardDraft(input: {

@@ -22,12 +22,14 @@ describe('AiService OpenAI-compatible integration', () => {
   let database: ZhijiDatabase
   let server: Server
   let approvedImageUrl: string
+  let invalidTranslationResponses: number
   const requests: Array<Record<string, unknown>> = []
 
   beforeEach(async () => {
     directory = mkdtempSync(join(tmpdir(), 'zhiji-ai-'))
     database = new ZhijiDatabase(join(directory, 'test.sqlite'))
     approvedImageUrl = ''
+    invalidTranslationResponses = 0
     requests.length = 0
     server = createServer(async (request, response) => {
       if (request.method === 'GET' && request.url === '/models') {
@@ -54,13 +56,18 @@ describe('AiService OpenAI-compatible integration', () => {
         const userContent = messages.find((message) => message.role === 'user')?.content ?? ''
         let content: string
         if (systemContent.includes('专业学术译者')) {
-          const payload = JSON.parse(userContent) as { paragraphs: Array<{ index: number; text: string }> }
-          content = JSON.stringify({
-            translations: payload.paragraphs.map((paragraph) => ({
-              index: paragraph.index,
-              chinese: `DEL ${paragraph.text.match(/ZHIJI_CITATION_\d+/g)?.join(' 与 ') ?? ''} 提出了动态退出策略。`
-            }))
-          })
+          if (invalidTranslationResponses > 0) {
+            invalidTranslationResponses -= 1
+            content = '{"translations":['
+          } else {
+            const payload = JSON.parse(userContent) as { paragraphs: Array<{ index: number; text: string }> }
+            content = JSON.stringify({
+              translations: payload.paragraphs.map((paragraph) => ({
+                index: paragraph.index,
+                chinese: `DEL ${paragraph.text.match(/ZHIJI_CITATION_\d+/g)?.join(' 与 ') ?? ''} 提出了动态退出策略。`
+              }))
+            })
+          }
         } else if (serialized.includes('候选知识卡')) {
           content = JSON.stringify({ suggestedTitle: 'CUDA Graph：降低推理调度开销', cards: [
             { title: 'CUDA Graph', body: 'CUDA Graph 会记录并复用 GPU 操作图，降低重复提交开销。', imageUrl: approvedImageUrl, relationTitles: ['Kernel Launch'], sourceQuote: 'CUDA Graph 会记录一组 GPU 操作。', confidence: 0.94 },
@@ -137,6 +144,8 @@ describe('AiService OpenAI-compatible integration', () => {
     expect(sourceDrafts.drafts[0]).toMatchObject({ title: 'CUDA Graph', sourceId: source.id })
     expect(sourceDrafts.drafts[0].anchor?.quote).toContain('CUDA Graph')
 
+    invalidTranslationResponses = 1
+    const translationRequestsBefore = requests.length
     const translation = await ai.translateAcademicParagraphs([{
       index: 6,
       text: 'DEL (Zarch et al., 2025) improves decoding over prior work [12].'
@@ -148,6 +157,7 @@ describe('AiService OpenAI-compatible integration', () => {
     const translationRequest = requests.at(-1)
     expect(JSON.stringify(translationRequest)).not.toContain('(Zarch et al., 2025)')
     expect(JSON.stringify(translationRequest)).toContain('ZHIJI_CITATION_0000')
+    expect(requests.length - translationRequestsBefore).toBe(2)
   })
 
   it('recovers architecture images from legacy Xiaohongshu sources stored as web pages', async () => {

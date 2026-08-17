@@ -372,6 +372,19 @@ test('offers whole-source knowledge candidates before completing a read', async 
     await page.getByRole('button', { name: '展开陪读 AI' }).click()
     await expect(page.locator('.learning-workspace')).not.toHaveClass(/is-memory-collapsed|is-ai-collapsed/)
 
+    const aiPaneWidthBeforeResize = await page.locator('.ai-pane').evaluate((element) => element.getBoundingClientRect().width)
+    const divider = page.getByRole('separator', { name: '调整阅读区和陪读 AI 宽度' })
+    const dividerBox = await divider.boundingBox()
+    if (!dividerBox) throw new Error('AI pane divider was not visible')
+    await page.mouse.move(dividerBox.x + dividerBox.width / 2, dividerBox.y + dividerBox.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(dividerBox.x - 72, dividerBox.y + dividerBox.height / 2, { steps: 5 })
+    await page.mouse.up()
+    const aiPaneWidthAfterResize = await page.locator('.ai-pane').evaluate((element) => element.getBoundingClientRect().width)
+    const sourceWidthAfterResize = await page.locator('.source-stage').evaluate((element) => element.getBoundingClientRect().width)
+    expect(aiPaneWidthAfterResize).toBeGreaterThan(aiPaneWidthBeforeResize + 50)
+    expect(sourceWidthAfterResize).toBeGreaterThanOrEqual(519)
+
     const directQuote = '并行草稿生成会在一次前向中预测多个候选 Token。'
     await page.locator('.reader-article p').first().evaluate((paragraph) => {
       const range = document.createRange()
@@ -386,7 +399,9 @@ test('offers whole-source knowledge candidates before completing a read', async 
     const directSend = page.getByRole('button', { name: '发送引用并解释' })
     await expect(directSend).toBeEnabled()
     await directSend.click()
-    await expect(page.locator('.chat-message.user').last()).toHaveText('请解释这段引用，帮助我理解。')
+    const quotedQuestion = page.locator('.chat-message.user').last()
+    await expect(quotedQuestion).toContainText(directQuote)
+    await expect(quotedQuestion).toContainText('请解释这段引用，帮助我理解。')
     await expect(page.locator('.assistant-explanation-content').last()).toContainText('目标模型并行验证这些候选', { timeout: 10_000 })
     expect(chatRequest).toContain(directQuote)
     expect(chatRequest).toContain('请解释这段引用')
@@ -612,6 +627,63 @@ test('searches, downloads, and reads an open paper as a clean English PDF and st
     await expect.poll(async () => page.evaluate(() => window.getSelection()?.toString().trim())).toBe('自投机解码动态选择退出层')
     await page.getByRole('button', { name: '引用选中' }).click()
     await expect(page.locator('.selection-context span')).toHaveText('自投机解码动态选择退出层')
+
+    const highlightDrag = await translatedParagraph.evaluate((element) => {
+      const text = element.querySelector('p')?.firstChild
+      if (!(text instanceof Text)) throw new Error('Translated paragraph text node was not found')
+      const quote = '自投机解码动态选择退出层'
+      const start = (text.nodeValue ?? '').indexOf(quote)
+      const first = document.createRange()
+      first.setStart(text, start)
+      first.setEnd(text, start + 1)
+      const last = document.createRange()
+      last.setStart(text, start + quote.length - 1)
+      last.setEnd(text, start + quote.length)
+      const firstRect = first.getBoundingClientRect()
+      const lastRect = last.getBoundingClientRect()
+      return { startX: firstRect.left + 1, startY: firstRect.top + firstRect.height / 2, endX: lastRect.right - 1, endY: lastRect.top + lastRect.height / 2 }
+    })
+    await page.mouse.move(highlightDrag.startX, highlightDrag.startY)
+    await page.mouse.down()
+    await page.mouse.move(highlightDrag.endX, highlightDrag.endY, { steps: 4 })
+    await page.mouse.up()
+    await expect.poll(async () => page.evaluate(() => window.getSelection()?.toString().trim())).toBe('自投机解码动态选择退出层')
+    await page.getByRole('button', { name: '黄色高亮选中文字' }).click()
+    await expect.poll(async () => page.evaluate((sourceId) => {
+      const value = window.localStorage.getItem(`zhiji:paper-annotations:${sourceId}`)
+      return value ? JSON.parse(value).length : 0
+    }, source.id)).toBe(1)
+    await expect.poll(async () => page.evaluate(() => CSS.highlights.has('zhiji-paper-yellow'))).toBe(true)
+
+    const noteDrag = await translatedParagraph.evaluate((element) => {
+      const text = element.querySelector('p')?.firstChild
+      if (!(text instanceof Text)) throw new Error('Translated paragraph text node was not found')
+      const quote = '退出层与推测长度'
+      const start = (text.nodeValue ?? '').indexOf(quote)
+      const first = document.createRange()
+      first.setStart(text, start)
+      first.setEnd(text, start + 1)
+      const last = document.createRange()
+      last.setStart(text, start + quote.length - 1)
+      last.setEnd(text, start + quote.length)
+      const firstRect = first.getBoundingClientRect()
+      const lastRect = last.getBoundingClientRect()
+      return { startX: firstRect.left + 1, startY: firstRect.top + firstRect.height / 2, endX: lastRect.right - 1, endY: lastRect.top + lastRect.height / 2 }
+    })
+    await page.mouse.move(noteDrag.startX, noteDrag.startY)
+    await page.mouse.down()
+    await page.mouse.move(noteDrag.endX, noteDrag.endY, { steps: 4 })
+    await page.mouse.up()
+    await expect.poll(async () => page.evaluate(() => window.getSelection()?.toString().trim())).toBe('退出层与推测长度')
+    await page.getByRole('button', { name: '给选中文字添加批注' }).click()
+    await page.getByLabel('批注文字').fill('这里是 DEL 的核心动态决策。')
+    await page.getByLabel('批注文字').press('Enter')
+    await expect(page.locator('.paper-inline-note')).toContainText('这里是 DEL 的核心动态决策。')
+    await expect.poll(async () => page.evaluate((sourceId) => {
+      const value = window.localStorage.getItem(`zhiji:paper-annotations:${sourceId}`)
+      return value ? JSON.parse(value).length : 0
+    }, source.id)).toBe(2)
+    await page.screenshot({ path: join(process.cwd(), 'test-results', 'paper-chinese-annotations.png'), fullPage: true })
 
     await page.getByRole('button', { name: '英文', exact: true }).click()
     await expect(page.locator('.original-paper-text-block')).toContainText('DEL dynamically selects the exit layer')
