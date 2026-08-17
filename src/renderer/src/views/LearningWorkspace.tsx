@@ -76,6 +76,8 @@ interface CompletionCandidate {
 
 type ReadingViewMode = 'original' | 'reader' | 'chinese'
 
+const implicitSelectionQuestion = '请解释这段引用，帮助我理解。'
+
 const escapePaperText = (value: string): string => value
   .replaceAll('&', '&amp;')
   .replaceAll('<', '&lt;')
@@ -1033,18 +1035,21 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     flushDeferredReaderUpdates()
     setSelectedText(text.slice(0, 12000))
     if (!text) notify('先在正文里选中一段文字', 'neutral')
-    else notify('已把选中文字带给 AI', 'success')
+    else notify('已引用正文，可直接发送给 AI 解释', 'success')
     return text
   }
 
   const sendQuestion = async (): Promise<void> => {
-    if (!source || !question.trim() || streamingId) return
+    const typedQuestion = question.trim()
+    const quotedText = selectedText.trim()
+    if (!source || (!typedQuestion && !quotedText) || streamingId) return
+    const effectiveQuestion = typedQuestion || implicitSelectionQuestion
     const conversationId = crypto.randomUUID()
     const createdAt = new Date().toISOString()
     const userMessage: ChatMessage = {
       id: crypto.randomUUID(),
       role: 'user',
-      content: question.trim(),
+      content: effectiveQuestion,
       createdAt
     }
     const assistantMessage: ChatMessage = {
@@ -1059,8 +1064,8 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     const request = {
       conversationId,
       sourceId: source.id,
-      question: question.trim(),
-      selectedText: selectedText || null
+      question: effectiveQuestion,
+      selectedText: quotedText || null
     }
     pendingInteractionRef.current = { question: request.question, selectedText: request.selectedText }
     setQuestion('')
@@ -1763,7 +1768,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
                     void sendQuestion()
                   }
                 }}
-                placeholder="问一个具体问题…"
+                placeholder={selectedText ? '直接发送引用，或补充你的问题…' : '问一个具体问题…'}
                 rows={3}
               />
               <div className="composer-actions">
@@ -1771,7 +1776,15 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
                 {streamingId ? (
                   <button className="send-button stop" onClick={() => void stopChat()}><StopCircle size={17} /></button>
                 ) : (
-                  <button className="send-button" onClick={() => void sendQuestion()} disabled={!question.trim()}><Send size={17} /></button>
+                  <button
+                    className="send-button"
+                    onClick={() => void sendQuestion()}
+                    disabled={!question.trim() && !selectedText.trim()}
+                    aria-label={selectedText && !question.trim() ? '发送引用并解释' : '发送问题'}
+                    title={selectedText && !question.trim() ? '发送引用并让 AI 解释' : '发送'}
+                  >
+                    <Send size={17} />
+                  </button>
                 )}
               </div>
             </div>

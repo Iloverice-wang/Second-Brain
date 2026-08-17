@@ -302,6 +302,7 @@ test('offers whole-source knowledge candidates before completing a read', async 
   database.close()
 
   let cardDraftRequest = ''
+  let chatRequest = ''
   const mockServer = createServer(async (request, response) => {
     if (request.method !== 'POST') return void response.writeHead(404).end()
     const chunks: Buffer[] = []
@@ -311,6 +312,7 @@ test('offers whole-source knowledge candidates before completing a read', async 
       messages?: Array<{ role?: string; content?: string }>
     }
     if (requestBody.stream) {
+      chatRequest = requestBody.messages?.find((message) => message.role === 'user')?.content ?? ''
       response.writeHead(200, { 'content-type': 'text/event-stream' })
       response.write(`data: ${JSON.stringify({ id: 'reading-chat', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { content: '草稿模型提出多个候选，目标模型并行验证这些候选。整段末尾不应被保存。' }, finish_reason: null }] })}\n\n`)
       response.end('data: [DONE]\n\n')
@@ -370,12 +372,31 @@ test('offers whole-source knowledge candidates before completing a read', async 
     await page.getByRole('button', { name: '展开陪读 AI' }).click()
     await expect(page.locator('.learning-workspace')).not.toHaveClass(/is-memory-collapsed|is-ai-collapsed/)
 
+    const directQuote = '并行草稿生成会在一次前向中预测多个候选 Token。'
+    await page.locator('.reader-article p').first().evaluate((paragraph) => {
+      const range = document.createRange()
+      range.selectNodeContents(paragraph)
+      const selection = window.getSelection()
+      selection?.removeAllRanges()
+      selection?.addRange(range)
+    })
+    await page.getByRole('button', { name: '引用正文' }).click()
+    await expect(page.locator('.selection-context')).toContainText(directQuote)
+    await expect(page.getByPlaceholder('直接发送引用，或补充你的问题…')).toBeVisible()
+    const directSend = page.getByRole('button', { name: '发送引用并解释' })
+    await expect(directSend).toBeEnabled()
+    await directSend.click()
+    await expect(page.locator('.chat-message.user').last()).toHaveText('请解释这段引用，帮助我理解。')
+    await expect(page.locator('.assistant-explanation-content').last()).toContainText('目标模型并行验证这些候选', { timeout: 10_000 })
+    expect(chatRequest).toContain(directQuote)
+    expect(chatRequest).toContain('请解释这段引用')
+
     await page.getByPlaceholder('问一个具体问题…').fill('候选是怎样验证的？')
     await page.getByPlaceholder('问一个具体问题…').press('Enter')
     const explanation = page.locator('.assistant-explanation-content').last()
     await expect(explanation).toContainText('目标模型并行验证这些候选', { timeout: 10_000 })
     await expect.poll(async () => explanation.evaluate((element) => window.getComputedStyle(element.closest('.assistant-message-body') as Element).fontSize)).toBe('13px')
-    const saveSelected = page.getByRole('button', { name: '保存选中', exact: true })
+    const saveSelected = page.getByRole('button', { name: '保存选中', exact: true }).last()
     await expect(saveSelected).toBeDisabled()
     await explanation.evaluate((element) => {
       const node = element.querySelector('p')?.firstChild
