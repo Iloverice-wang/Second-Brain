@@ -1,0 +1,24 @@
+appId: app.zhiji.desktop.development
+productName: 知迹开发版
+asar: true
+directories:
+  output: dist-development
+extraMetadata:
+  name: zhiji-development
+  productName: 知迹开发版
+files:
+  - out/**/*
+  - package.json
+extraResources:
+  - from: native/bin/zhiji-ocr
+    to: native/zhiji-ocr
+mac:
+  icon: assets/app-icon.icns
+  category: public.app-category.education
+  target:
+    - dmg
+    - zip
+  hardenedRuntime: true
+  gatekeeperAssess: false
+dmg:
+  title: 知迹开发版 ${version}

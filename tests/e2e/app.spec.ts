@@ -96,6 +96,19 @@ test('imports, archives, reads, and remembers a local article', async () => {
     await page.getByRole('button', { name: /知识卡 1/ }).click()
     await page.getByRole('button', { name: /CUDA Graph/ }).first().click()
     await expect(page.locator('.card-detail')).toContainText('来源轨迹')
+    const knowledgeLayout = await page.evaluate(() => {
+      const list = document.querySelector('.library-list')?.getBoundingClientRect()
+      const detail = document.querySelector('.card-detail')?.getBoundingClientRect()
+      const body = document.querySelector('.card-detail .knowledge-markdown')
+      if (!list || !detail || !body) throw new Error('知识卡双栏布局未出现')
+      return {
+        listWidth: list.width,
+        detailWidth: detail.width,
+        bodyFontSize: window.getComputedStyle(body).fontSize
+      }
+    })
+    expect(knowledgeLayout.detailWidth / knowledgeLayout.listWidth).toBeGreaterThan(1.7)
+    expect(knowledgeLayout.bodyFontSize).toBe('14px')
     await page.locator('.provenance-section button').click()
     await expect(page.getByRole('button', { name: '阅读模式' })).toHaveClass(/is-active/)
     await expect.poll(async () => page.evaluate(() => window.getSelection()?.toString() ?? ''), { timeout: 5_000 }).toContain('CUDA Graph 会把一组 GPU 操作记录成可重复提交的图')

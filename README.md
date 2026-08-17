@@ -44,6 +44,15 @@ pnpm dist
 
 构建产物位于 `dist/`。当前本地构建会使用机器上可用的签名身份，但未进行 Apple notarization；若对外分发，需要配置正式 Developer ID 与公证凭据。
 
+日常开发使用隔离的开发版，避免覆盖正在阅读的稳定版：
+
+```bash
+pnpm build
+pnpm pack:development
+```
+
+开发版产物位于 `dist-development/`，应安装为「知迹开发版.app」。它使用独立的 Bundle ID 和 `zhiji-development` 用户数据目录，可与「知迹.app」同时运行。后续验证新功能时只替换开发版。
+
 ## 数据与隐私
 
 - 数据库、归档正文和图片默认保存在 Electron 的 macOS 用户数据目录；可在“设置 → 在 Finder 中查看数据”打开。

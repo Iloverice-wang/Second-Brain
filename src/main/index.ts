@@ -28,6 +28,11 @@ protocol.registerSchemesAsPrivileged([
   }
 ])
 
+const isDevelopmentEdition = ['zhiji-development', '知迹开发版'].includes(app.getName())
+if (isDevelopmentEdition) {
+  app.setPath('userData', join(app.getPath('appData'), 'zhiji-development'))
+}
+
 const hasSingleInstanceLock = app.requestSingleInstanceLock()
 if (!hasSingleInstanceLock) app.quit()
 
@@ -103,7 +108,7 @@ const createWindow = (): void => {
     minWidth: 1120,
     minHeight: 720,
     show: true,
-    title: '知迹',
+    title: isDevelopmentEdition ? '知迹开发版' : '知迹',
     titleBarStyle: 'hiddenInset',
     trafficLightPosition: { x: 18, y: 18 },
     backgroundColor: '#f5f2ea',
