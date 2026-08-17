@@ -68,6 +68,11 @@ describe('AiService OpenAI-compatible integration', () => {
               }))
             })
           }
+        } else if (systemContent.includes('讲解知识点提取器')) {
+          content = JSON.stringify({ cards: [
+            { title: 'CUDA Graph', body: 'CUDA Graph 记录并复用 GPU 操作图，从而减少重复提交开销。', imageUrl: approvedImageUrl, relationTitles: ['Kernel Launch'], confidence: 0.95 },
+            { title: 'Kernel Launch 开销', body: 'Kernel Launch 开销是 CPU 向 GPU 逐个提交内核时产生的固定调度成本。', imageUrl: '', relationTitles: ['CUDA Graph'], confidence: 0.9 }
+          ] })
         } else if (serialized.includes('候选知识卡')) {
           content = JSON.stringify({ suggestedTitle: 'CUDA Graph：降低推理调度开销', cards: [
             { title: 'CUDA Graph', body: 'CUDA Graph 会记录并复用 GPU 操作图，降低重复提交开销。', imageUrl: approvedImageUrl, relationTitles: ['Kernel Launch'], sourceQuote: 'CUDA Graph 会记录一组 GPU 操作。', confidence: 0.94 },
@@ -137,6 +142,17 @@ describe('AiService OpenAI-compatible integration', () => {
     expect(draft.body).not.toContain('not-allowed.png')
     expect(draft.anchor?.quote).toContain('CUDA Graph')
     expect(JSON.stringify(requests)).toContain('推理调度文章')
+
+    const explanationDrafts = await ai.createExplanationKnowledgeDrafts({
+      sourceId: source.id,
+      explanation: '这里没看懂。CUDA Graph 可以减少 Kernel Launch 开销，两者是不同概念。',
+      question: '这里没看懂',
+      selectedText: 'CUDA Graph 会记录一组 GPU 操作。'
+    })
+    expect(explanationDrafts.map((entry) => entry.title)).toEqual(['CUDA Graph', 'Kernel Launch 开销'])
+    expect(explanationDrafts[0]?.body).toContain('记录并复用 GPU 操作图')
+    expect(explanationDrafts[1]?.body).toContain('固定调度成本')
+    expect(explanationDrafts.every((entry) => !entry.body.includes('这里没看懂'))).toBe(true)
 
     const sourceDrafts = await ai.createSourceKnowledgeDrafts({ sourceId: source.id, limit: 6 })
     expect(sourceDrafts.drafts).toHaveLength(2)

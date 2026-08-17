@@ -593,11 +593,10 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
   const [question, setQuestion] = useState('')
   const [selectedText, setSelectedText] = useState('')
   const [streamingId, setStreamingId] = useState<string | null>(null)
-  const [draft, setDraft] = useState<KnowledgeCardDraft | null>(null)
-  const [draftDecision, setDraftDecision] = useState<'create' | 'supplement'>('create')
+  const [explanationCandidates, setExplanationCandidates] = useState<CompletionCandidate[] | null>(null)
   const [assistantSelection, setAssistantSelection] = useState<{ messageId: string; text: string } | null>(null)
   const [draftPreparing, setDraftPreparing] = useState<{ messageId: string; mode: 'selection' | 'full' } | null>(null)
-  const [draftSaving, setDraftSaving] = useState(false)
+  const [explanationSaving, setExplanationSaving] = useState(false)
   const [sessionCards, setSessionCards] = useState<KnowledgeCard[]>([])
   const [libraryCards, setLibraryCards] = useState<KnowledgeCardSummary[]>([])
   const [completing, setCompleting] = useState(false)
@@ -717,7 +716,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
             : 'reader'
     )
     setMessages([])
-    setDraft(null)
+    setExplanationCandidates(null)
     setSessionCards([])
     setCompletionCandidates([])
     setOrganizeAttempted(false)
@@ -1294,22 +1293,39 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     if (!selected || draftPreparing) return
     setDraftPreparing({ messageId: message.id, mode })
     try {
-      const next = await window.zhiji.createCardDraft({
+      const messageIndex = messages.findIndex((entry) => entry.id === message.id)
+      const questionMessage = messageIndex > 0
+        ? messages.slice(0, messageIndex).reverse().find((entry) => entry.role === 'user')
+        : undefined
+      const drafts = await window.zhiji.createExplanationKnowledgeDrafts({
         sourceId: source.id,
-        selectedText: selected,
-        question: messages.slice().reverse().find((entry) => entry.role === 'user')?.content
+        explanation: selected,
+        question: questionMessage?.content,
+        selectedText: questionMessage?.quotedText ?? null,
+        limit: 4
       })
-      if (next.suggestedExistingCardId) {
-        const existing = await window.zhiji.getCard(next.suggestedExistingCardId)
-        if (existing && !next.body.includes(existing.body)) {
-          next.body = mergeKnowledgeMarkdown(existing.body, next.body)
+      const candidates = await Promise.all(drafts.map(async (entry): Promise<CompletionCandidate> => {
+        let nextDraft = entry
+        if (entry.suggestedExistingCardId) {
+          const existing = await window.zhiji.getCard(entry.suggestedExistingCardId)
+          if (existing && !entry.body.includes(existing.body)) {
+            nextDraft = { ...entry, body: mergeKnowledgeMarkdown(existing.body, entry.body) }
+          }
         }
-        setDraftDecision('supplement')
-      } else {
-        setDraftDecision('create')
+        return {
+          id: `explanation-${crypto.randomUUID()}`,
+          draft: nextDraft,
+          decision: nextDraft.suggestedExistingCardId ? 'supplement' : 'create',
+          selected: true,
+          expanded: drafts.length === 1
+        }
+      }))
+      if (!candidates.length) {
+        notify('这段讲解里没有识别到可独立保存的知识点', 'neutral')
+        return
       }
       setAssistantSelection(null)
-      setDraft(next)
+      setExplanationCandidates(candidates)
     } catch (error) {
       notify(errorMessage(error), 'error')
     } finally {
@@ -1317,25 +1333,33 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     }
   }
 
-  const saveDraft = async (): Promise<void> => {
-    if (!draft) return
-    setDraftSaving(true)
+  const saveExplanationCandidates = async (): Promise<void> => {
+    if (!explanationCandidates) return
+    const selected = explanationCandidates.filter((candidate) => candidate.selected)
+    if (!selected.length || selected.some((candidate) => !draftReady(candidate.draft))) return
+    setExplanationSaving(true)
     try {
-      const card = await window.zhiji.saveCardDraft({
-        decision: draftDecision,
-        cardId: draftDecision === 'supplement' ? draft.suggestedExistingCardId ?? undefined : undefined,
-        draft: sanitizeDraft(draft, libraryCards)
+      const saved: KnowledgeCard[] = []
+      for (const candidate of selected) {
+        saved.push(await window.zhiji.saveCardDraft({
+          decision: candidate.decision,
+          cardId: candidate.decision === 'supplement' ? candidate.draft.suggestedExistingCardId ?? undefined : undefined,
+          draft: sanitizeDraft(candidate.draft, libraryCards)
+        }))
+      }
+      setSessionCards((current) => {
+        const savedIds = new Set(saved.map((card) => card.id))
+        return [...saved, ...current.filter((card) => !savedIds.has(card.id))]
       })
-      setSessionCards((current) => [card, ...current.filter((item) => item.id !== card.id)])
       setLibraryCards(await window.zhiji.listCards())
-      setDraft(null)
+      setExplanationCandidates(null)
       const refreshed = await window.zhiji.getSource(sourceId)
       if (refreshed) setSource(refreshed)
-      notify(draftDecision === 'supplement' ? '知识卡已补充，旧版本仍然保留' : '知识卡已保存', 'success')
+      notify(`已写入 ${saved.length} 个独立知识点`, 'success')
     } catch (error) {
       notify(errorMessage(error), 'error')
     } finally {
-      setDraftSaving(false)
+      setExplanationSaving(false)
     }
   }
 
@@ -1938,34 +1962,68 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
               ><PanelRightClose size={16} /></button>
             </header>
 
-        {draft ? (
-          <div className="draft-editor page-scroll">
+        {explanationCandidates ? (
+          <div className="explanation-candidate-panel page-scroll">
             <div className="draft-editor-header">
-              <div><p className="eyebrow">尚未写入</p><h2>整理知识卡</h2></div>
-              <button className="icon-button" onClick={() => setDraft(null)}><X size={16} /></button>
+              <div><p className="eyebrow">由你确认</p><h2>从讲解中提取知识点</h2></div>
+              <button className="icon-button" aria-label="关闭知识点候选" onClick={() => setExplanationCandidates(null)}><X size={16} /></button>
             </div>
-            {draft.suggestedExistingCardTitle && (
-              <div className="merge-suggestion">
-                <Link2 size={16} />
-                <span>可能与“{draft.suggestedExistingCardTitle}”是同一知识点</span>
-              </div>
-            )}
-            <div className="decision-switch">
-              <button className={draftDecision === 'create' ? 'is-active' : ''} onClick={() => setDraftDecision('create')}>新建</button>
-              <button className={draftDecision === 'supplement' ? 'is-active' : ''} disabled={!draft.suggestedExistingCardId} onClick={() => setDraftDecision('supplement')}>补充已有</button>
+            <p className="explanation-candidate-note">AI 已把讲解拆成独立概念。每张卡只解释自己的知识点，只写入你勾选的内容。</p>
+            <div className="knowledge-candidate-list explanation-candidate-list">
+              {explanationCandidates.map((candidate) => (
+                <article key={candidate.id} className={`knowledge-candidate${candidate.selected ? ' is-selected' : ''}`}>
+                  <div className="candidate-summary">
+                    <button
+                      className="candidate-check"
+                      aria-label={candidate.selected ? `取消选择 ${candidate.draft.title}` : `选择 ${candidate.draft.title}`}
+                      onClick={() => setExplanationCandidates((current) => current?.map((entry) => entry.id === candidate.id ? { ...entry, selected: !entry.selected } : entry) ?? null)}
+                    >
+                      {candidate.selected ? <CheckCircle2 size={18} /> : <Circle size={18} />}
+                    </button>
+                    <button
+                      className="candidate-main"
+                      onClick={() => setExplanationCandidates((current) => current?.map((entry) => entry.id === candidate.id ? { ...entry, expanded: !entry.expanded } : entry) ?? null)}
+                    >
+                      <span>
+                        <strong>{candidate.draft.title}</strong>
+                        <small>{candidate.decision === 'supplement' ? `补充已有卡「${candidate.draft.suggestedExistingCardTitle}」` : '新建知识卡'} · {Math.round(candidate.draft.confidence * 100)}% 可信</small>
+                      </span>
+                      <ChevronRight className={candidate.expanded ? 'is-rotated' : ''} size={16} />
+                    </button>
+                  </div>
+                  {candidate.expanded ? (
+                    <div className="candidate-editor">
+                      {candidate.draft.suggestedExistingCardId ? (
+                        <div className="decision-switch candidate-decision">
+                          <button className={candidate.decision === 'supplement' ? 'is-active' : ''} onClick={() => setExplanationCandidates((current) => current?.map((entry) => entry.id === candidate.id ? { ...entry, decision: 'supplement' } : entry) ?? null)}>补充已有</button>
+                          <button className={candidate.decision === 'create' ? 'is-active' : ''} onClick={() => setExplanationCandidates((current) => current?.map((entry) => entry.id === candidate.id ? { ...entry, decision: 'create' } : entry) ?? null)}>另建新卡</button>
+                        </div>
+                      ) : null}
+                      <label className="field"><span>知识点名称</span><input value={candidate.draft.title} onChange={(event) => setExplanationCandidates((current) => current?.map((entry) => entry.id === candidate.id ? { ...entry, draft: { ...entry.draft, title: event.target.value } } : entry) ?? null)} /></label>
+                      <KnowledgeMarkdownEditor compact body={candidate.draft.body} onChange={(body) => setExplanationCandidates((current) => current?.map((entry) => entry.id === candidate.id ? { ...entry, draft: { ...entry.draft, body } } : entry) ?? null)} />
+                      <AutomaticRelations
+                        titles={candidate.draft.relationTitles}
+                        cards={libraryCards}
+                        excludedCardId={candidate.draft.suggestedExistingCardId}
+                        onOpenCard={onOpenCard}
+                      />
+                    </div>
+                  ) : null}
+                </article>
+              ))}
             </div>
-            <label className="field"><span>知识点名称</span><input value={draft.title} onChange={(event) => setDraft({ ...draft, title: event.target.value })} /></label>
-            <KnowledgeMarkdownEditor body={draft.body} onChange={(body) => setDraft({ ...draft, body })} />
-            <AutomaticRelations
-              titles={draft.relationTitles}
-              cards={libraryCards}
-              excludedCardId={draft.suggestedExistingCardId}
-              onOpenCard={onOpenCard}
-            />
-            <button className="button primary full" disabled={draftSaving || !draftReady(draft)} onClick={() => void saveDraft()}>
-              {draftSaving ? <LoaderCircle className="spin" size={16} /> : <Save size={16} />}
-              确认写入第二大脑
-            </button>
+            <div className="explanation-candidate-actions">
+              <button type="button" className="button ghost" onClick={() => setExplanationCandidates(null)} disabled={explanationSaving}>返回对话</button>
+              <button
+                type="button"
+                className="button primary"
+                onClick={() => void saveExplanationCandidates()}
+                disabled={explanationSaving || !explanationCandidates.some((candidate) => candidate.selected) || explanationCandidates.some((candidate) => candidate.selected && !draftReady(candidate.draft))}
+              >
+                {explanationSaving ? <LoaderCircle className="spin" size={15} /> : <Save size={15} />}
+                写入 {explanationCandidates.filter((candidate) => candidate.selected).length} 个知识点
+              </button>
+            </div>
           </div>
         ) : (
           <>
@@ -2010,7 +2068,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
                               onClick={() => void prepareDraft(message, assistantSelection?.messageId === message.id ? assistantSelection.text : '', 'selection')}
                             >
                               {draftPreparing?.messageId === message.id && draftPreparing.mode === 'selection' ? <LoaderCircle className="spin" size={14} /> : <Highlighter size={14} />}
-                              保存选中
+                              从选中提取
                             </button>
                             <button
                               className="save-explanation"
@@ -2018,7 +2076,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
                               onClick={() => void prepareDraft(message, message.content, 'full')}
                             >
                               {draftPreparing?.messageId === message.id && draftPreparing.mode === 'full' ? <LoaderCircle className="spin" size={14} /> : <Save size={14} />}
-                              保存整段
+                              从整段提取
                             </button>
                           </div>
                         </div>

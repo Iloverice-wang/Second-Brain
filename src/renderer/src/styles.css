@@ -3291,6 +3291,47 @@ kbd {
   background: var(--surface);
 }
 
+.explanation-candidate-panel {
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+  padding: 18px 14px 14px;
+  background: var(--surface);
+}
+
+.explanation-candidate-note {
+  margin: 8px 0 13px;
+  color: var(--ink-muted);
+  font-size: 10px;
+  line-height: 1.55;
+}
+
+.explanation-candidate-list {
+  border-top: 1px solid var(--line);
+}
+
+.explanation-candidate-panel .candidate-editor {
+  padding-right: 10px;
+  padding-left: 10px;
+}
+
+.explanation-candidate-actions {
+  position: sticky;
+  bottom: -14px;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 7px;
+  margin: auto -14px -14px;
+  padding: 10px 14px 14px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.explanation-candidate-actions .button {
+  justify-content: center;
+}
+
 .knowledge-markdown-editor textarea {
   width: 100%;
   min-height: 230px;

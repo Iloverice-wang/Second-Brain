@@ -643,6 +643,97 @@ ${selectedText}`
     }
   }
 
+  async createExplanationKnowledgeDrafts(input: {
+    sourceId: string
+    explanation: string
+    question?: string
+    selectedText?: string | null
+    limit?: number
+  }): Promise<KnowledgeCardDraft[]> {
+    const source = this.database.getSourceDetail(input.sourceId)
+    if (!source) throw new Error('当前信息源不存在')
+    const explanation = input.explanation.trim()
+    if (!explanation) throw new Error('请先选择一段值得整理的讲解')
+    if (!this.keyStore.has()) throw new Error('提取知识点需要 AI，请先在设置中配置 API Key')
+    const limit = Math.round(clamp(Number(input.limit ?? 4), 1, 6))
+    const existingCards = this.database.listCards(120)
+    const imageCandidates = await this.knowledgeImageCandidates(source)
+    const completion = await this.client().chat.completions.create({
+      model: this.getSettings().model,
+      response_format: { type: 'json_object' },
+      messages: [
+        {
+          role: 'system',
+          content: `你是“知迹”的讲解知识点提取器。用户保存的是一段 AI 讲解，这段讲解可能回答了一个具体问题，它本身不是知识卡。请从中识别可长期复用的独立知识点，再为每个知识点分别生成候选卡。
+
+只输出 JSON：
+{
+  "cards": [
+    {
+      "title": "唯一、稳定、具体的知识点名称",
+      "body": "只解释这一个知识点的 Markdown 正文",
+      "imageUrl": "最匹配的候选图片 url，不需要时为空字符串",
+      "relationTitles": ["只能逐字选择已有知识卡的标题"],
+      "confidence": 0到1之间的数字
+    }
+  ]
+}
+
+必须遵守：
+1. 最多输出 ${limit} 张，宁缺毋滥；如果讲解中没有独立、可复用的知识点，cards 返回空数组。
+2. 一张卡只解释一个知识点。不要把整个问题、整段问答或“这里为什么”当成知识点。
+3. title 必须是术语、方法、机制、系统或稳定概念的名称，不能是句子、问题或文章小标题。
+4. body 必须能脱离本次对话独立阅读，开头直接定义该知识点，随后解释其机制、作用或必要边界。
+5. 可以用最多一句话说明引出该概念的上下文，但不要保留“你问到”“这段”“上文”“AI 认为”等对话痕迹。
+6. 讲解中同时出现两个必须分开理解的概念时，拆成两张；同一概念的定义、机制和例子应留在同一张。
+7. 不得补写讲解和当前来源无法支持的结论。
+8. body 使用自然、准确的 Markdown，简单概念不必强行套标题或列表。
+9. 具名论文方法或系统如果有对应架构图，imageUrl 选最匹配的本地候选图；通用概念没有专属图时留空。
+10. relationTitles 只能从已有知识卡标题中选择，不得创造关系卡。`
+        },
+        {
+          role: 'user',
+          content: `当前来源：${source.title}
+用户选中的原文：${input.selectedText?.trim() || '无'}
+用户问题：${input.question?.trim() || '无'}
+
+已有知识卡（用于统一命名和识别重复）：
+${JSON.stringify(existingCards)}
+
+可用的本地来源图片（按需选用，不能改写 url）：
+${JSON.stringify(imageCandidates)}
+
+待拆分的 AI 讲解：
+${explanation.slice(0, 18_000)}`
+        }
+      ]
+    })
+    const payload = this.parseSourceDrafts(completion.choices[0]?.message?.content ?? '{}')
+    const rawCards = Array.isArray(payload.cards) ? payload.cards : []
+    const seenTitles = new Set<string>()
+    return rawCards.flatMap((value): KnowledgeCardDraft[] => {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return []
+      const card = value as Record<string, unknown>
+      const title = typeof card.title === 'string' ? card.title.trim().slice(0, 100) : ''
+      const body = knowledgeBodyFromPayload(card, '', imageCandidates)
+      const canonicalTitle = title.toLocaleLowerCase()
+      if (!title || !body || seenTitles.has(canonicalTitle)) return []
+      seenTitles.add(canonicalTitle)
+      const existing = this.database.suggestExistingCard(title, [])
+      return [{
+        title,
+        aliases: [],
+        body,
+        relationTitles: canonicalRelationTitles(card.relationTitles, existingCards, existing?.id),
+        sourceId: source.id,
+        anchor: this.anchorForText(source.id, input.selectedText?.trim() || title),
+        suggestedExistingCardId: existing?.id ?? null,
+        suggestedExistingCardTitle: existing?.title ?? null,
+        confidence: clamp(Number(card.confidence ?? 0.75), 0, 1)
+      }]
+    }).slice(0, limit)
+  }
+
   async createSourceKnowledgeDrafts(input: {
     sourceId: string
     limit?: number

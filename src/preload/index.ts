@@ -24,6 +24,7 @@ const api: ZhijiApi = {
   listCards: () => ipcRenderer.invoke('cards:list'),
   getCard: (id) => ipcRenderer.invoke('cards:get', id),
   createCardDraft: (input) => ipcRenderer.invoke('cards:create-draft', input),
+  createExplanationKnowledgeDrafts: (input) => ipcRenderer.invoke('cards:create-explanation-drafts', input),
   createSourceKnowledgeDrafts: (input) => ipcRenderer.invoke('cards:create-source-drafts', input),
   getSourceKnowledgeDrafts: (sourceId) => ipcRenderer.invoke('cards:get-source-drafts', sourceId),
   refreshSourceKnowledgeDrafts: (input) => ipcRenderer.invoke('cards:refresh-source-drafts', input),

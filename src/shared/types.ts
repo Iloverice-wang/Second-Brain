@@ -324,6 +324,13 @@ export interface ZhijiApi {
     selectedText: string
     question?: string
   }): Promise<KnowledgeCardDraft>
+  createExplanationKnowledgeDrafts(input: {
+    sourceId: string
+    explanation: string
+    question?: string
+    selectedText?: string | null
+    limit?: number
+  }): Promise<KnowledgeCardDraft[]>
   createSourceKnowledgeDrafts(input: {
     sourceId: string
     limit?: number

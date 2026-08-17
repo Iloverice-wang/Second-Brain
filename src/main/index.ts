@@ -257,6 +257,11 @@ const registerIpc = (): void => {
       requireServices().ai.createCardDraft(input)
   )
   handle(
+    'cards:create-explanation-drafts',
+    (_event, input: { sourceId: string; explanation: string; question?: string; selectedText?: string | null; limit?: number }) =>
+      requireServices().ai.createExplanationKnowledgeDrafts(input)
+  )
+  handle(
     'cards:create-source-drafts',
     (_event, input: { sourceId: string; limit?: number }) =>
       requireServices().ai.createSourceKnowledgeDrafts(input)

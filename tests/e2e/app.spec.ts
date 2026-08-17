@@ -319,14 +319,15 @@ test('offers whole-source knowledge candidates before completing a read', async 
       return
     }
     const systemContent = requestBody.messages?.find((message) => message.role === 'system')?.content ?? ''
-    if (systemContent.includes('中文知识卡草稿')) {
+    if (systemContent.includes('讲解知识点提取器')) {
       cardDraftRequest = requestBody.messages?.find((message) => message.role === 'user')?.content ?? ''
       response.writeHead(200, { 'content-type': 'application/json' })
       response.end(JSON.stringify({
         id: 'selected-draft', object: 'chat.completion', created: 0, model: 'test-model',
-        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify({
-          title: '候选并行验证', body: '目标模型并行验证草稿模型提出的候选。', relationTitles: ['投机解码'], confidence: 0.93
-        }) } }]
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify({ cards: [
+          { title: '候选并行验证', body: '候选并行验证是指目标模型在一次前向计算中同时检验多个草稿候选。', relationTitles: ['投机解码'], confidence: 0.93 },
+          { title: '草稿模型', body: '草稿模型用更低成本提出候选 Token，候选必须再由目标模型验证。', relationTitles: ['投机解码'], confidence: 0.89 }
+        ] }) } }]
       }))
       return
     }
@@ -411,7 +412,7 @@ test('offers whole-source knowledge candidates before completing a read', async 
     const explanation = page.locator('.assistant-explanation-content').last()
     await expect(explanation).toContainText('目标模型并行验证这些候选', { timeout: 10_000 })
     await expect.poll(async () => explanation.evaluate((element) => window.getComputedStyle(element.closest('.assistant-message-body') as Element).fontSize)).toBe('13px')
-    const saveSelected = page.getByRole('button', { name: '保存选中', exact: true }).last()
+    const saveSelected = page.getByRole('button', { name: '从选中提取', exact: true }).last()
     await expect(saveSelected).toBeDisabled()
     await explanation.evaluate((element) => {
       const node = element.querySelector('p')?.firstChild
@@ -431,16 +432,26 @@ test('offers whole-source knowledge candidates before completing a read', async 
     await expect(saveSelected).toBeEnabled()
     await page.screenshot({ path: join(process.cwd(), 'test-results', 'assistant-selection-save.png'), fullPage: true })
     await saveSelected.click()
-    await expect(page.getByRole('heading', { name: '整理知识卡' })).toBeVisible({ timeout: 10_000 })
+    await expect(page.getByRole('heading', { name: '从讲解中提取知识点' })).toBeVisible({ timeout: 10_000 })
     expect(cardDraftRequest).toContain('目标模型并行验证这些候选')
     expect(cardDraftRequest).not.toContain('整段末尾不应被保存')
-    await page.locator('.draft-editor-header .icon-button').click()
+    const explanationCandidates = page.locator('.explanation-candidate-list .knowledge-candidate')
+    await expect(explanationCandidates).toHaveCount(2)
+    await expect(explanationCandidates.nth(0)).toContainText('候选并行验证')
+    await expect(explanationCandidates.nth(1)).toContainText('草稿模型')
+    await explanationCandidates.nth(0).locator('.candidate-main').click()
+    await expect(explanationCandidates.nth(0).locator('textarea')).toHaveValue(/\u5019\u9009\u5e76\u884c\u9a8c\u8bc1\u662f\u6307/)
+    await explanationCandidates.nth(1).locator('.candidate-check').click()
+    await expect(page.getByRole('button', { name: '写入 1 个知识点' })).toBeEnabled()
+    await page.screenshot({ path: join(process.cwd(), 'test-results', 'explanation-knowledge-candidates.png'), fullPage: true })
+    await page.getByRole('button', { name: '写入 1 个知识点' }).click()
+    await expect(page.getByText('已写入 1 个独立知识点')).toBeVisible()
 
     await page.getByRole('button', { name: '查看 2 个候选' }).click()
     await expect(page.getByRole('heading', { name: '整理这次学到的知识' })).toBeVisible()
     await expect(page.getByText('并行草稿生成', { exact: true })).toBeVisible({ timeout: 15_000 })
     await expect(page.getByText('P-EAGLE', { exact: true })).toBeVisible()
-    await expect(page.getByRole('button', { name: '确认写入 2 个知识点' })).toBeEnabled()
+    await expect(page.getByRole('button', { name: '确认写入 3 个知识点' })).toBeEnabled()
     const firstCandidate = page.locator('.knowledge-candidate').first()
     await firstCandidate.locator('.candidate-main').click()
     await expect(firstCandidate.getByText('知识正文', { exact: true })).toBeVisible()
@@ -449,13 +460,13 @@ test('offers whole-source knowledge candidates before completing a read', async 
     await expect(firstCandidate.getByText('只能连接你已经拥有的知识卡')).toHaveCount(0)
     await expect(firstCandidate.getByText('将保留本篇来源')).toHaveCount(0)
     await page.screenshot({ path: join(process.cwd(), 'test-results', 'knowledge-candidates.png'), fullPage: true })
-    await page.getByRole('button', { name: '确认写入 2 个知识点' }).click()
-    await expect(page.getByText('本次学习完成，记录了 2 个知识点')).toBeVisible()
+    await page.getByRole('button', { name: '确认写入 3 个知识点' }).click()
+    await expect(page.getByText('本次学习完成，记录了 3 个知识点')).toBeVisible()
     const result = await page.evaluate(async () => ({ cards: await window.zhiji.listCards(), dashboard: await window.zhiji.dashboard() }))
-    expect(result.cards).toHaveLength(3)
-    expect(result.dashboard.stats.learningCount).toBe(2)
+    expect(result.cards).toHaveLength(4)
+    expect(result.dashboard.stats.learningCount).toBe(3)
     await page.getByRole('button', { name: '知识库', exact: true }).click()
-    await page.getByRole('button', { name: /知识卡 3/ }).click()
+    await page.getByRole('button', { name: /知识卡 4/ }).click()
     await page.locator('.library-card-row').filter({
       has: page.locator('.card-title-line strong').filter({ hasText: /^并行草稿生成$/ })
     }).click()
