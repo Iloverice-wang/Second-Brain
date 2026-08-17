@@ -1,6 +1,6 @@
 import { app, safeStorage } from 'electron'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { JSDOM } from 'jsdom'
 import OpenAI from 'openai'
 import type {
@@ -16,6 +16,7 @@ import type {
 import { formatKnowledgeBody, toKnowledgeMarkdown } from '../shared/knowledge-body'
 import { knowledgeImageUrl } from '../shared/knowledge-media'
 import { ZhijiDatabase } from './database'
+import { OcrService } from './ocr'
 
 interface DraftPayload {
   title?: unknown
@@ -23,6 +24,7 @@ interface DraftPayload {
   mechanism?: unknown
   boundary?: unknown
   body?: unknown
+  imageUrl?: unknown
   relationTitles?: unknown
   confidence?: unknown
 }
@@ -53,7 +55,15 @@ const knowledgeBodyFromPayload = (
   imageCandidates: KnowledgeImageCandidate[] = []
 ): string => {
   const markdownBody = typeof payload.body === 'string' && payload.body.trim() ? payload.body.trim() : ''
-  if (markdownBody) return sanitizeKnowledgeMarkdown(toKnowledgeMarkdown(markdownBody), imageCandidates)
+  const requestedImageUrl = typeof payload.imageUrl === 'string' ? payload.imageUrl.trim() : ''
+  const selectedImage = requestedImageUrl
+    ? imageCandidates.find((candidate) => candidate.url === requestedImageUrl)
+    : undefined
+  if (markdownBody) {
+    const sanitized = sanitizeKnowledgeMarkdown(toKnowledgeMarkdown(markdownBody), imageCandidates)
+    if (!selectedImage || sanitized.includes(selectedImage.url)) return sanitized
+    return `${sanitized}\n\n![${selectedImage.label.slice(0, 120)}](${selectedImage.url})`
+  }
   const gist = typeof payload.gist === 'string' ? payload.gist.trim() : ''
   const mechanism = Array.isArray(payload.mechanism)
     ? payload.mechanism
@@ -181,10 +191,12 @@ export class ApiKeyStore {
 export class AiService {
   private controllers = new Map<string, AbortController>()
   private analysisJobs = new Map<string, Promise<SourceKnowledgeDrafts>>()
+  private imageTextCache = new Map<string, Promise<string>>()
 
   constructor(
     private database: ZhijiDatabase,
-    private keyStore: ApiKeyStore
+    private keyStore: ApiKeyStore,
+    private ocr?: OcrService
   ) {}
 
   getSettings(): AiSettings {
@@ -195,24 +207,100 @@ export class AiService {
     return this.keyStore.has()
   }
 
-  private knowledgeImageCandidates(source: SourceDetail): KnowledgeImageCandidate[] {
+  private localAssetPath(source: SourceDetail, url: string): string | null {
+    const prefix = `zhiji-asset://source/${source.id}/`
+    if (!url.startsWith(prefix)) return null
+    const root = source.archivedHtmlPath ? dirname(source.archivedHtmlPath) : source.originalPath ? dirname(source.originalPath) : null
+    if (!root) return null
+    const relativePath = decodeURIComponent(url.slice(prefix.length))
+    if (!relativePath || relativePath.split('/').includes('..')) return null
+    const path = join(root, relativePath)
+    return existsSync(path) ? path : null
+  }
+
+  private imageText(path: string | null): Promise<string> {
+    if (!path || !this.ocr?.available()) return Promise.resolve('')
+    const cached = this.imageTextCache.get(path)
+    if (cached) return cached
+    const pending = this.ocr.recognize(path)
+      .then((result) => result.text.replace(/\s+/g, ' ').trim().slice(0, 1_200))
+      .catch(() => '')
+    this.imageTextCache.set(path, pending)
+    return pending
+  }
+
+  private async legacyXiaohongshuImages(source: SourceDetail): Promise<KnowledgeImageCandidate[]> {
+    if (!source.originalPath || !existsSync(source.originalPath)) return []
+    try {
+      const raw = readFileSync(source.originalPath, 'utf8')
+      const looksLikeXiaohongshu = source.platform === 'xiaohongshu' ||
+        source.url?.includes('xiaohongshu.com') ||
+        raw.includes('og:xhs:') ||
+        /["']imageList["']\s*:/.test(raw)
+      if (!looksLikeXiaohongshu) return []
+      const dom = new JSDOM(raw, { url: source.url ?? 'https://www.xiaohongshu.com/' })
+      const metas = Array.from(dom.window.document.querySelectorAll('meta[property="og:image"]')) as unknown as Array<{
+        getAttribute: (name: string) => string | null
+      }>
+      const remoteUrls = metas
+        .map((meta) => meta.getAttribute('content')?.trim() ?? '')
+        .filter(Boolean)
+      const originalFiles = join(dirname(source.originalPath), 'original_files')
+      const candidates: KnowledgeImageCandidate[] = []
+      for (const [index, remoteUrl] of [...new Set(remoteUrls)].slice(0, 12).entries()) {
+        let filename = ''
+        try {
+          filename = basename(new URL(remoteUrl).pathname)
+        } catch {
+          continue
+        }
+        const localPath = join(originalFiles, filename)
+        if (!filename || !existsSync(localPath)) continue
+        const imageText = await this.imageText(localPath)
+        const label = imageText || `小红书原图 ${index + 1}`
+        candidates.push({
+          label: label.slice(0, 1_200),
+          url: `zhiji-asset://source/${source.id}/original_files/${encodeURIComponent(filename)}`
+        })
+      }
+      return candidates
+    } catch {
+      return []
+    }
+  }
+
+  private async knowledgeImageCandidates(source: SourceDetail): Promise<KnowledgeImageCandidate[]> {
     const candidates: KnowledgeImageCandidate[] = []
     const seen = new Set<string>()
     if (source.html) {
       const dom = new JSDOM(`<main>${source.html}</main>`)
       const images = Array.from(dom.window.document.querySelectorAll('img')) as unknown as Array<{
         getAttribute: (name: string) => string | null
-        closest: (selector: string) => { querySelector: (selector: string) => { textContent: string | null } | null } | null
+        closest: (selector: string) => {
+          querySelector: (selector: string) => { textContent: string | null } | null
+          getAttribute: (name: string) => string | null
+        } | null
       }>
-      images.forEach((image, index) => {
+      for (const [index, image] of images.entries()) {
         const url = image.getAttribute('src')?.trim() ?? ''
-        if (!url.startsWith(`zhiji-asset://source/${source.id}/`) || seen.has(url)) return
+        if (!url.startsWith(`zhiji-asset://source/${source.id}/`) || seen.has(url)) continue
         const figure = image.closest('figure')
-        const label = figure?.querySelector('figcaption')?.textContent?.trim() ||
+        const visibleLabel = figure?.querySelector('figcaption')?.textContent?.trim() ||
           image.getAttribute('alt')?.trim() || image.getAttribute('title')?.trim() || `来源图片 ${index + 1}`
+        const embeddedText = figure?.getAttribute?.('data-image-text')?.trim() ?? ''
+        const recognizedText = embeddedText || await this.imageText(this.localAssetPath(source, url))
+        const label = [visibleLabel, recognizedText].filter(Boolean).join('；')
         seen.add(url)
-        candidates.push({ label: label.slice(0, 220), url })
-      })
+        candidates.push({ label: label.slice(0, 1_200), url })
+      }
+    }
+
+    if (candidates.length === 0) {
+      for (const candidate of await this.legacyXiaohongshuImages(source)) {
+        if (seen.has(candidate.url)) continue
+        seen.add(candidate.url)
+        candidates.push(candidate)
+      }
     }
 
     if (source.platform === 'paper') {
@@ -484,7 +572,7 @@ ${memoryContext}`
     if (!this.keyStore.has()) return this.fallbackDraft(input.sourceId, selectedText, anchor)
 
     const existingCards = this.database.listCards(200)
-    const imageCandidates = this.knowledgeImageCandidates(source)
+    const imageCandidates = await this.knowledgeImageCandidates(source)
 
     const completion = await this.client().chat.completions.create({
       model: this.getSettings().model,
@@ -496,10 +584,11 @@ ${memoryContext}`
 {
   "title": "唯一、具体的知识点名称",
   "body": "可独立阅读的 Markdown 知识正文",
+  "imageUrl": "最匹配的候选图片完整 url；不需要图片时为空字符串",
   "relationTitles": ["只能逐字选择已有知识卡的标题"],
   "confidence": 0到1之间的数字
 }
-不要虚构来源或知识。body 应根据概念本身选择最自然的表达：简单概念用一到数段文字即可；只有确有结构时才使用标题、列表、表格或公式。不要套用固定模板。图片只在能显著帮助理解架构、流程、图表或空间关系时使用，格式为 ![准确图注](候选图片的完整 url)，只能逐字使用候选图片 URL；没有必要或没有合适图片时不要插图。relationTitles 只能从用户消息给出的已有知识卡标题中选择；没有直接关联就返回空数组。`
+不要虚构来源或知识。body 应根据概念本身选择最自然的表达：简单概念用一到数段文字即可；只有确有结构时才使用标题、列表、表格或公式。不要套用固定模板。若知识点是论文提出的具名模型、方法或系统，并且候选中存在它的架构图、模块图或执行流程图，imageUrl 必须选择最匹配的一张；KV Cache 等没有专属来源图的通用概念保持为空。图片 URL 必须逐字来自候选列表，正文中无需重复写图片 Markdown，系统会按 imageUrl 插入。relationTitles 只能从用户消息给出的已有知识卡标题中选择；没有直接关联就返回空数组。`
         },
         {
           role: 'user',
@@ -593,7 +682,7 @@ ${selectedText}`
       updatedAt: new Date().toISOString()
     })
     const existingCards = this.database.listCards(120)
-    const imageCandidates = this.knowledgeImageCandidates(source)
+    const imageCandidates = await this.knowledgeImageCandidates(source)
     const sourceContent = source.content.slice(0, 60_000)
     const previousDrafts = previous.drafts.map((draft) => ({
       ...draft,
@@ -614,6 +703,7 @@ ${selectedText}`
     {
       "title": "唯一、具体、可长期复用的原子知识点名称",
       "body": "可独立阅读的 Markdown 知识正文",
+      "imageUrl": "最匹配的候选图片完整 url；不需要图片时为空字符串",
       "relationTitles": ["只能逐字选择已有知识卡的标题"],
       "sourceQuote": "能在原文中逐字找到、最能支撑这张卡的短摘录",
       "confidence": 0到1之间的数字
@@ -630,7 +720,7 @@ ${selectedText}`
 6. 如果候选与已有卡相同，title 优先沿用已有卡名称；系统会在下一步建议合并。
 7. 对纯图片或视频来源，只依据已保存的文案、字幕和 OCR 文本整理。
 8. body 使用自然、准确的 Markdown。简单概念用一到数段文字即可；只有内容确有结构时才使用标题、列表、表格或公式，不要给所有卡套同一种模板。
-9. 图片只在能显著帮助理解架构、流程、图表或空间关系时使用。格式为 ![准确图注](候选图片的完整 url)，只能逐字使用候选图片 URL；无必要或无合适图片时不要插图。
+9. 若知识点是论文提出的具名模型、方法或系统，并且候选中存在它的架构图、模块图或执行流程图，imageUrl 必须选择最匹配的一张；KV Cache 等没有专属来源图的通用概念保持为空。图片 URL 必须逐字来自候选列表，正文中无需重复写图片 Markdown，系统会按 imageUrl 插入。
 10. relationTitles 只能从“已有知识卡”的 title 中逐字选择；没有直接关联就返回空数组，绝不能创造不存在的卡。
 11. suggestedTitle 用于知识库检索：原题若已准确、具体就原样保留；只有域名、平台后缀、夸张口语或无法说明主题时才改写。不要在末尾添加“小红书”“微信公众号”“抖音”。`
         },

@@ -714,6 +714,19 @@ export class SourceService {
       )
       if (local) localImages.push(local)
     }
+    const imageTexts: string[] = []
+    for (const filename of localImages.slice(0, 12)) {
+      if (!this.ocr.available()) {
+        imageTexts.push('')
+        continue
+      }
+      try {
+        const result = await this.ocr.recognize(join(imagesDirectory, filename))
+        imageTexts.push(result.text.replace(/\s+/g, ' ').trim().slice(0, 1_200))
+      } catch {
+        imageTexts.push('')
+      }
+    }
 
     const description = note.description.replace(/\s*#([^#\s]+)#?/g, ' #$1').trim()
     const looksBlocked = /登录|验证码|扫码|安全验证|打开小红书/i.test(description) && description.length < 120
@@ -729,7 +742,7 @@ export class SourceService {
       : ['<p>这篇图文笔记没有提取到独立正文，请结合下方图片阅读。</p>']
     const figures = localImages.map(
       (filename, index) =>
-        `<figure><img src="zhiji-asset://source/${input.source.id}/images/${encodeURIComponent(filename)}" alt="${this.escapeHtml(note.title)}，图片 ${index + 1}" loading="lazy"><figcaption>图片 ${index + 1} / ${localImages.length}</figcaption></figure>`
+        `<figure${imageTexts[index] ? ` data-image-text="${this.escapeHtml(imageTexts[index])}"` : ''}><img src="zhiji-asset://source/${input.source.id}/images/${encodeURIComponent(filename)}" alt="${this.escapeHtml(note.title)}，图片 ${index + 1}" loading="lazy"><figcaption>图片 ${index + 1} / ${localImages.length}</figcaption></figure>`
     )
     const articleDocument = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${this.escapeHtml(note.title)}</title></head><body><article>${bodyParts.join('')}${figures.join('')}</article></body></html>`
     const indexedText = [note.title, note.author ? `作者：${note.author}` : '', description].filter(Boolean).join('\n\n')

@@ -234,11 +234,11 @@ describe('Xiaohongshu note extraction', () => {
     const root = mkdtempSync(join(tmpdir(), 'zhiji-xhs-'))
     directories.push(root)
     const database = new ZhijiDatabase(join(root, 'test.sqlite'))
-    const service = new SourceService(
-      database,
-      { available: () => false } as never,
-      join(root, 'sources')
-    )
+    const recognize = vi.fn(async (path: string) => ({
+      text: path.includes('02.webp') ? 'DSpark Parallel Block Sequential Block architecture' : 'MoE overview',
+      lines: []
+    }))
+    const service = new SourceService(database, { available: () => true, recognize } as never, join(root, 'sources'))
     const imported = service.createWebSource('https://www.xiaohongshu.com/explore/abc')
     const html = `<!doctype html><html><body><script>
       window.__INITIAL_STATE__={"note":{"noteDetailMap":{"abc":{"note":{"noteId":"abc","title":"三张图学 MoE","desc":"正文会进入全文搜索。","user":{"nickname":"学习者"},"imageList":[{"urlDefault":"https://one.localhost/1.jpg"},{"urlDefault":"https://two.localhost/2.webp"}]}}}}};
@@ -276,6 +276,8 @@ describe('Xiaohongshu note extraction', () => {
     expect(archived.content).toContain('正文会进入全文搜索')
     expect(archived.html).toContain(`zhiji-asset://source/${imported.source.id}/images/01.jpg`)
     expect(archived.html).toContain(`zhiji-asset://source/${imported.source.id}/images/02.webp`)
+    expect(archived.html).toContain('data-image-text="DSpark Parallel Block Sequential Block architecture"')
+    expect(recognize).toHaveBeenCalledTimes(2)
     expect(readFileSync(join(root, 'sources', imported.source.id, 'images', '01.jpg'), 'utf8')).toContain('one.localhost/1.jpg')
     expect(database.search('正文')).toEqual(expect.arrayContaining([expect.objectContaining({ id: imported.source.id })]))
     database.close()

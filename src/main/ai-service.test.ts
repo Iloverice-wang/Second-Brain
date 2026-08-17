@@ -63,11 +63,11 @@ describe('AiService OpenAI-compatible integration', () => {
           })
         } else if (serialized.includes('候选知识卡')) {
           content = JSON.stringify({ suggestedTitle: 'CUDA Graph：降低推理调度开销', cards: [
-            { title: 'CUDA Graph', body: `CUDA Graph 会记录并复用 GPU 操作图，降低重复提交开销。\n\n![CUDA Graph 流程](${approvedImageUrl})`, relationTitles: ['Kernel Launch'], sourceQuote: 'CUDA Graph 会记录一组 GPU 操作。', confidence: 0.94 },
+            { title: 'CUDA Graph', body: 'CUDA Graph 会记录并复用 GPU 操作图，降低重复提交开销。', imageUrl: approvedImageUrl, relationTitles: ['Kernel Launch'], sourceQuote: 'CUDA Graph 会记录一组 GPU 操作。', confidence: 0.94 },
             { title: 'Kernel Launch 开销', body: '逐个发射 Kernel 会带来固定调度开销。', relationTitles: ['CUDA Graph'], sourceQuote: '降低重复提交开销', confidence: 0.88 }
           ] })
         } else {
-          content = JSON.stringify({ title: 'CUDA Graph', body: `记录并复用 GPU 操作图，降低重复提交开销。\n\n![CUDA Graph 流程](${approvedImageUrl})\n\n![外部图片](https://example.com/not-allowed.png)`, relationTitles: ['Kernel Launch'], confidence: 0.96 })
+          content = JSON.stringify({ title: 'CUDA Graph', body: '记录并复用 GPU 操作图，降低重复提交开销。\n\n![外部图片](https://example.com/not-allowed.png)', imageUrl: approvedImageUrl, relationTitles: ['Kernel Launch'], confidence: 0.96 })
         }
         response.writeHead(200, { 'content-type': 'application/json' })
         response.end(JSON.stringify({
@@ -148,5 +148,54 @@ describe('AiService OpenAI-compatible integration', () => {
     const translationRequest = requests.at(-1)
     expect(JSON.stringify(translationRequest)).not.toContain('(Zarch et al., 2025)')
     expect(JSON.stringify(translationRequest)).toContain('ZHIJI_CITATION_0000')
+  })
+
+  it('recovers architecture images from legacy Xiaohongshu sources stored as web pages', async () => {
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('Mock AI server did not start')
+    const source = database.createSource({
+      kind: 'web',
+      platform: 'web',
+      title: 'DSpark 论文方法',
+      url: 'https://www.xiaohongshu.com/explore/dspark'
+    })
+    const sourceDirectory = join(directory, 'sources', source.id)
+    const originalFiles = join(sourceDirectory, 'original_files')
+    mkdirSync(originalFiles, { recursive: true })
+    const textPath = join(sourceDirectory, 'article.txt')
+    const articlePath = join(sourceDirectory, 'article.html')
+    const originalPath = join(sourceDirectory, 'original.html')
+    const filename = 'dspark-architecture'
+    writeFileSync(textPath, 'DSpark 使用并行块与顺序块。', 'utf8')
+    writeFileSync(articlePath, '<p>DSpark 使用并行块与顺序块。</p>', 'utf8')
+    writeFileSync(originalPath, `<meta property="og:image" content="https://sns-webpic-qc.xhscdn.com/${filename}">`, 'utf8')
+    writeFileSync(join(originalFiles, filename), 'fake image', 'utf8')
+    approvedImageUrl = `zhiji-asset://source/${source.id}/original_files/${filename}`
+    database.updateSource(source.id, {
+      status: 'ready',
+      textPath,
+      archivedHtmlPath: articlePath,
+      originalPath,
+      content: 'DSpark 使用并行块与顺序块。'
+    })
+    const keyStore = new ApiKeyStore(join(directory, 'legacy-secrets.json'))
+    keyStore.set('test-key')
+    const recognize = vi.fn(async () => ({
+      text: 'DSpark Hardware-Aware Prefix Scheduler Parallel Block Sequential Block',
+      lines: []
+    }))
+    const ai = new AiService(database, keyStore, { available: () => true, recognize } as never)
+    ai.saveSettings({
+      baseUrl: `http://localhost:${address.port}`,
+      model: 'test-model',
+      reviewDailyTarget: 3,
+      relatedKnowledgeLimit: 3
+    })
+
+    const draft = await ai.createCardDraft({ sourceId: source.id, selectedText: 'DSpark' })
+
+    expect(draft.body).toContain(approvedImageUrl)
+    expect(recognize).toHaveBeenCalledWith(join(originalFiles, filename))
+    expect(JSON.stringify(requests.at(-1))).toContain('Hardware-Aware Prefix Scheduler')
   })
 })

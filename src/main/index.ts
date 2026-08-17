@@ -8,7 +8,7 @@ import {
   shell
 } from 'electron'
 import { join, extname } from 'node:path'
-import { createReadStream, existsSync, rmSync, statSync } from 'node:fs'
+import { closeSync, createReadStream, existsSync, openSync, readSync, rmSync, statSync } from 'node:fs'
 import { Readable } from 'node:stream'
 import type { ChatRequest, ImportResult, KnowledgeCardDraft, PaperSearchResult } from '../shared/types'
 import type { IpcMainInvokeEvent } from 'electron'
@@ -42,8 +42,7 @@ let papers: PaperService | null = null
 
 const mimeForPath = (path: string): string => {
   const extension = extname(path).toLocaleLowerCase()
-  return (
-    {
+  const known = {
       '.png': 'image/png',
       '.jpg': 'image/jpeg',
       '.jpeg': 'image/jpeg',
@@ -56,8 +55,24 @@ const mimeForPath = (path: string): string => {
       '.txt': 'text/plain; charset=utf-8',
       '.mp4': 'video/mp4',
       '.webm': 'video/webm'
-    }[extension] ?? 'application/octet-stream'
-  )
+    }[extension]
+  if (known) return known
+  try {
+    const descriptor = openSync(path, 'r')
+    const header = Buffer.alloc(12)
+    try {
+      readSync(descriptor, header, 0, header.length, 0)
+    } finally {
+      closeSync(descriptor)
+    }
+    if (header.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'image/png'
+    if (header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff) return 'image/jpeg'
+    if (header.toString('ascii', 0, 4) === 'RIFF' && header.toString('ascii', 8, 12) === 'WEBP') return 'image/webp'
+    if (['GIF87a', 'GIF89a'].includes(header.toString('ascii', 0, 6))) return 'image/gif'
+  } catch {
+    // Fall through to a generic binary response.
+  }
+  return 'application/octet-stream'
 }
 
 const isExternalHttpUrl = (value: string): boolean => {
@@ -353,7 +368,7 @@ app.whenReady().then(async () => {
   database = new ZhijiDatabase(databasePath)
   const ocr = new OcrService()
   sources = new SourceService(database, ocr)
-  ai = new AiService(database, new ApiKeyStore())
+  ai = new AiService(database, new ApiKeyStore(), ocr)
   papers = new PaperService(database, sources, ai)
   backup = new BackupService(database, sources.sourceRoot)
   weixin = new WeixinInboxService(database, (count) => {
