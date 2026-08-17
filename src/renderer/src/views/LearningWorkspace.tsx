@@ -15,7 +15,10 @@ import {
   Languages,
   LoaderCircle,
   MessageCircleQuestion,
-  MoreHorizontal,
+  PanelLeftClose,
+  PanelLeftOpen,
+  PanelRightClose,
+  PanelRightOpen,
   RefreshCw,
   RotateCcw,
   Save,
@@ -516,6 +519,8 @@ function AutomaticRelations({ titles, cards, excludedCardId, onOpenCard }: Autom
 export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, onOpenSettings, notify }: Props) {
   const [source, setSource] = useState<SourceDetail | null>(null)
   const [viewMode, setViewMode] = useState<ReadingViewMode>('reader')
+  const [memoryPaneCollapsed, setMemoryPaneCollapsed] = useState(false)
+  const [aiPaneCollapsed, setAiPaneCollapsed] = useState(false)
   const [browserState, setBrowserState] = useState<BrowserState>(emptyBrowserState)
   const [archiving, setArchiving] = useState(false)
   const [selectedCard, setSelectedCard] = useState<KnowledgeCard | null>(null)
@@ -1216,51 +1221,80 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     ? Math.round((paperReading.completedBlocks / paperReading.totalBlocks) * 100)
     : 0
   const browserModeVisible = source?.platform !== 'paper' && viewMode === 'original'
+  const workspaceClassName = [
+    'learning-workspace',
+    memoryPaneCollapsed ? 'is-memory-collapsed' : '',
+    aiPaneCollapsed ? 'is-ai-collapsed' : ''
+  ].filter(Boolean).join(' ')
 
   if (!source) {
     return <div className="center-empty"><LoaderCircle className="spin" size={28} /><p>正在打开学习现场…</p></div>
   }
 
   return (
-    <div className="learning-workspace">
-      <aside className="memory-context-pane">
-        <div className="context-pane-header">
-          <button className="icon-button" onClick={onBack} title="回到首页"><ArrowLeft size={17} /></button>
-          <div>
-            <small>本篇关联</small>
-            <strong>{source.relatedCards.length} 个旧知识</strong>
-          </div>
-        </div>
-        <div className="context-source-meta">
-          <span>{platformLabel(source.platform)}</span>
-          <p>{source.title}</p>
-          <small>{source.wordCount ? `${source.wordCount.toLocaleString()} 字` : '尚未提取正文'} · {formatDate(source.createdAt)}</small>
-        </div>
-        <div className="related-memory-list">
-          {source.relatedCards.map((card, index) => (
-            <button key={card.id} onClick={() => void openRelatedCard(card.id)}>
-              <span className="relation-node">{index + 1}</span>
-              <span>
-                <strong>{card.title}</strong>
-                <small>学过 {card.learningCount} 次 · {card.sourceCount} 来源</small>
-              </span>
-            </button>
-          ))}
-          {source.relatedCards.length === 0 && (
-            <div className="context-empty">
-              <Link2 size={21} />
-              <p>归档正文后，相关旧知识会出现在这里。</p>
+    <div className={workspaceClassName}>
+      <aside className={`memory-context-pane${memoryPaneCollapsed ? ' is-collapsed' : ''}`}>
+        {memoryPaneCollapsed ? (
+          <button
+            type="button"
+            className="collapsed-pane-control"
+            aria-label="展开旧知识"
+            aria-expanded="false"
+            title="展开旧知识"
+            onClick={() => setMemoryPaneCollapsed(false)}
+          >
+            <PanelLeftOpen size={17} />
+            <span>旧知识</span>
+          </button>
+        ) : (
+          <>
+            <div className="context-pane-header">
+              <button className="icon-button" onClick={onBack} title="回到首页"><ArrowLeft size={17} /></button>
+              <div>
+                <small>本篇关联</small>
+                <strong>{source.relatedCards.length} 个旧知识</strong>
+              </div>
+              <button
+                type="button"
+                className="icon-button quiet pane-toggle-button"
+                aria-label="收起旧知识"
+                aria-expanded="true"
+                title="收起旧知识"
+                onClick={() => setMemoryPaneCollapsed(true)}
+              ><PanelLeftClose size={16} /></button>
             </div>
-          )}
-        </div>
-        <button className="finish-learning-button" onClick={showCompletion}>
-          <Sparkles size={17} />
-          {sourceAnalysis?.status === 'analyzing'
-            ? 'AI 正在整理…'
-            : sourceAnalysis?.status === 'ready'
-              ? `查看 ${sourceAnalysis.drafts.length} 个候选`
-              : '整理并完成'}
-        </button>
+            <div className="context-source-meta">
+              <span>{platformLabel(source.platform)}</span>
+              <p>{source.title}</p>
+              <small>{source.wordCount ? `${source.wordCount.toLocaleString()} 字` : '尚未提取正文'} · {formatDate(source.createdAt)}</small>
+            </div>
+            <div className="related-memory-list">
+              {source.relatedCards.map((card, index) => (
+                <button key={card.id} onClick={() => void openRelatedCard(card.id)}>
+                  <span className="relation-node">{index + 1}</span>
+                  <span>
+                    <strong>{card.title}</strong>
+                    <small>学过 {card.learningCount} 次 · {card.sourceCount} 来源</small>
+                  </span>
+                </button>
+              ))}
+              {source.relatedCards.length === 0 && (
+                <div className="context-empty">
+                  <Link2 size={21} />
+                  <p>归档正文后，相关旧知识会出现在这里。</p>
+                </div>
+              )}
+            </div>
+            <button className="finish-learning-button" onClick={showCompletion}>
+              <Sparkles size={17} />
+              {sourceAnalysis?.status === 'analyzing'
+                ? 'AI 正在整理…'
+                : sourceAnalysis?.status === 'ready'
+                  ? `查看 ${sourceAnalysis.drafts.length} 个候选`
+                  : '整理并完成'}
+            </button>
+          </>
+        )}
       </aside>
 
       <section className="source-stage">
@@ -1590,12 +1624,33 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
         </div>
       </section>
 
-      <aside className="ai-pane">
-        <header className="ai-pane-header">
-          <span className="ai-avatar"><Sparkles size={17} /></span>
-          <div><strong>陪读 AI</strong><small>{source.platform === 'paper' ? '当前论文 + 你的第二大脑' : '当前文章 + 你的第二大脑'}</small></div>
-          <button className="icon-button quiet"><MoreHorizontal size={17} /></button>
-        </header>
+      <aside className={`ai-pane${aiPaneCollapsed ? ' is-collapsed' : ''}`}>
+        {aiPaneCollapsed ? (
+          <button
+            type="button"
+            className="collapsed-pane-control"
+            aria-label="展开陪读 AI"
+            aria-expanded="false"
+            title="展开陪读 AI"
+            onClick={() => setAiPaneCollapsed(false)}
+          >
+            <PanelRightOpen size={17} />
+            <span>陪读 AI</span>
+          </button>
+        ) : (
+          <>
+            <header className="ai-pane-header">
+              <span className="ai-avatar"><Sparkles size={17} /></span>
+              <div><strong>陪读 AI</strong><small>{source.platform === 'paper' ? '当前论文 + 你的第二大脑' : '当前文章 + 你的第二大脑'}</small></div>
+              <button
+                type="button"
+                className="icon-button quiet pane-toggle-button"
+                aria-label="收起陪读 AI"
+                aria-expanded="true"
+                title="收起陪读 AI"
+                onClick={() => setAiPaneCollapsed(true)}
+              ><PanelRightClose size={16} /></button>
+            </header>
 
         {draft ? (
           <div className="draft-editor page-scroll">
@@ -1720,6 +1775,8 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
                 )}
               </div>
             </div>
+          </>
+        )}
           </>
         )}
       </aside>

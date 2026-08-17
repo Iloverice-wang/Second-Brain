@@ -359,10 +359,22 @@ test('offers whole-source knowledge candidates before completing a read', async 
     await expect(page.getByRole('heading', { name: '投机解码中的并行草稿生成' })).toBeVisible({ timeout: 15_000 })
     await expect(page.getByRole('button', { name: '查看 2 个候选' })).toBeVisible({ timeout: 15_000 })
 
+    const sourceWidthBeforeCollapse = await page.locator('.source-stage').evaluate((element) => element.getBoundingClientRect().width)
+    await page.getByRole('button', { name: '收起旧知识' }).click()
+    await expect(page.locator('.learning-workspace')).toHaveClass(/is-memory-collapsed/)
+    await page.getByRole('button', { name: '收起陪读 AI' }).click()
+    await expect(page.locator('.learning-workspace')).toHaveClass(/is-ai-collapsed/)
+    const sourceWidthWithBothCollapsed = await page.locator('.source-stage').evaluate((element) => element.getBoundingClientRect().width)
+    expect(sourceWidthWithBothCollapsed / sourceWidthBeforeCollapse).toBeGreaterThan(1.4)
+    await page.getByRole('button', { name: '展开旧知识' }).click()
+    await page.getByRole('button', { name: '展开陪读 AI' }).click()
+    await expect(page.locator('.learning-workspace')).not.toHaveClass(/is-memory-collapsed|is-ai-collapsed/)
+
     await page.getByPlaceholder('问一个具体问题…').fill('候选是怎样验证的？')
     await page.getByPlaceholder('问一个具体问题…').press('Enter')
     const explanation = page.locator('.assistant-explanation-content').last()
     await expect(explanation).toContainText('目标模型并行验证这些候选', { timeout: 10_000 })
+    await expect.poll(async () => explanation.evaluate((element) => window.getComputedStyle(element.closest('.assistant-message-body') as Element).fontSize)).toBe('13px')
     const saveSelected = page.getByRole('button', { name: '保存选中', exact: true })
     await expect(saveSelected).toBeDisabled()
     await explanation.evaluate((element) => {
@@ -525,6 +537,7 @@ test('searches, downloads, and reads an open paper as a clean English PDF and st
 
     await page.getByRole('button', { name: '中文', exact: true }).click()
     await expect(page.locator('.paper-translated-paragraph')).toContainText('DEL 会为自投机解码动态选择退出层与推测长度。')
+    await expect.poll(async () => page.locator('.paper-translated-paragraph p').first().evaluate((element) => window.getComputedStyle(element).textIndent)).toBe('32px')
     await expect(page.locator('.paper-visual-figure')).toHaveCount(1)
     await expect.poll(async () => page.locator('.paper-visual-figure img').evaluate((image) => (image as HTMLImageElement).naturalWidth)).toBeGreaterThan(0)
     await expect(page.locator('.translated-paper-page')).toHaveCount(0)
