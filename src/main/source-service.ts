@@ -8,8 +8,10 @@ import {
   createWriteStream,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
   renameSync,
+  rmSync,
   unlinkSync,
   writeFileSync
 } from 'node:fs'
@@ -112,7 +114,7 @@ const urlsFromValue = (value: unknown, depth = 0): string[] => {
   return urls.length ? urls : Object.values(record).flatMap((item) => urlsFromValue(item, depth + 1))
 }
 
-const findBestDouyinRecord = (roots: unknown[]): JsonRecord | null => {
+const findBestDouyinRecord = (roots: unknown[], targetId?: string): JsonRecord | null => {
   let best: { record: JsonRecord; score: number } | null = null
   const seen = new Set<object>()
   let visited = 0
@@ -125,19 +127,21 @@ const findBestDouyinRecord = (roots: unknown[]): JsonRecord | null => {
       return
     }
     const record = value as JsonRecord
+    const id = firstText(record, ['awemeId', 'aweme_id', 'itemId', 'item_id'])
+    if (targetId && id && id !== targetId) return
     const description = firstText(record, ['desc', 'description', 'title', 'content'])
     const author = recordValue(record.author) || recordValue(record.user)
     const video = recordValue(record.video) || recordValue(record.videoInfo) || recordValue(record.video_info)
     const playUrls = urlsFromValue(video?.playAddr ?? video?.play_addr ?? record.playAddr ?? record.play_addr)
     const coverUrls = urlsFromValue(video?.cover ?? video?.originCover ?? record.cover)
     const score =
-      (record.awemeId || record.aweme_id || record.itemId || record.item_id ? 10 : 0) +
+      (id && id === targetId ? 100 : id ? 10 : 0) +
       (description ? 8 : 0) +
       (author ? 5 : 0) +
       (playUrls.length ? 15 : 0) +
       (coverUrls.length ? 4 : 0) +
       (video ? 6 : 0)
-    if (score > (best?.score ?? 0)) best = { record, score }
+    if ((id || video || playUrls.length) && score > (best?.score ?? 0)) best = { record, score }
     Object.values(record).forEach(visit)
   }
   roots.forEach(visit)
@@ -189,7 +193,7 @@ const parseEmbeddedJson = (text: string): unknown[] => {
   return values
 }
 
-const findBestNoteRecord = (roots: unknown[]): JsonRecord | null => {
+const findBestNoteRecord = (roots: unknown[], targetId?: string): JsonRecord | null => {
   let best: { record: JsonRecord; score: number } | null = null
   const seen = new Set<object>()
   let visited = 0
@@ -202,12 +206,15 @@ const findBestNoteRecord = (roots: unknown[]): JsonRecord | null => {
       return
     }
     const record = value as JsonRecord
+    const id = firstText(record, ['noteId', 'note_id'])
+    if (targetId && id && id !== targetId) return
     const images = imageUrlsFromRecord(record)
     const title = firstText(record, ['title', 'noteTitle', 'headline'])
     const description = firstText(record, ['desc', 'description', 'content', 'noteDesc'])
     const authorRecord = recordValue(record.user) || recordValue(record.author)
     const author = firstText(authorRecord, ['nickname', 'nickName', 'name'])
-    const score = images.length * 10 + (description ? 8 : 0) + (title ? 5 : 0) + (author ? 3 : 0) + (record.noteId || record.note_id ? 4 : 0)
+    const score = Math.min(images.length, 30) * 10 + (description ? 8 : 0) + (title ? 5 : 0) +
+      (author ? 3 : 0) + (id && id === targetId ? 500 : id ? 4 : 0)
     if (score > (best?.score ?? 0)) best = { record, score }
     Object.values(record).forEach(visit)
   }
@@ -235,7 +242,7 @@ export const extractXiaohongshuNoteFromHtml = (html: string, pageUrl: string): X
     document.querySelector<HTMLMetaElement>(`meta[property="${property}"], meta[name="${property}"]`)?.content?.trim() ?? ''
   const roots: unknown[] = []
   document.querySelectorAll('script').forEach((script) => roots.push(...parseEmbeddedJson(script.textContent ?? '')))
-  const best = findBestNoteRecord(roots)
+  const best = findBestNoteRecord(roots, new URL(pageUrl).pathname.match(/\/(?:explore|discovery\/item)\/([\w-]+)/)?.[1])
   const authorRecord = recordValue(best?.user) || recordValue(best?.author)
   const domText = (selectors: string): string =>
     textValue(document.querySelector<HTMLElement>(selectors)?.textContent)
@@ -256,7 +263,7 @@ export const extractXiaohongshuNoteFromHtml = (html: string, pageUrl: string): X
     domText('#detail-title, .note-content .title, [class*="note-content"] [class*="title"]') ||
     meta('og:title') ||
     document.title
-  const title = rawTitle.replace(/\s*[-|_]\s*小红书.*$/i, '').trim() || '小红书图文笔记'
+  const title = rawTitle.replace(/\s*[-|_]\s*(?:小红书|rednote).*$/i, '').trim() || '小红书图文笔记'
   const description =
     firstText(best, ['desc', 'description', 'content', 'noteDesc']) ||
     domText('#detail-desc, .note-content .desc, [class*="note-content"] [class*="desc"]') ||
@@ -283,6 +290,7 @@ const isAllowedXiaohongshuImageUrl = (value: string): boolean => {
       url.protocol === 'https:' &&
       (hostname === 'xhscdn.com' ||
         hostname.endsWith('.xhscdn.com') ||
+        hostname.endsWith('.rednotecdn.com') ||
         hostname === 'xiaohongshu.com' ||
         hostname.endsWith('.xiaohongshu.com'))
     )
@@ -309,31 +317,37 @@ export const extractDouyinVideoFromHtml = (html: string, pageUrl: string): Douyi
       }
     }
   })
-  const best = findBestDouyinRecord(roots)
+  const url = new URL(pageUrl)
+  const best = findBestDouyinRecord(roots, url.searchParams.get('modal_id') || url.pathname.match(/\/video\/(\d+)/)?.[1])
   const meta = (property: string): string =>
     document.querySelector<HTMLMetaElement>(`meta[property="${property}"], meta[name="${property}"]`)?.content?.trim() ?? ''
   const authorRecord = recordValue(best?.author) || recordValue(best?.user)
   const videoRecord = recordValue(best?.video) || recordValue(best?.videoInfo) || recordValue(best?.video_info)
+  const heading = textValue(document.querySelector('[data-e2e="detail-video-info"] h1, [data-e2e="video-detail"] h1')?.textContent)
+  const video = document.querySelector<HTMLVideoElement>('[data-e2e="video-detail"] video')
   const description =
-    firstText(best, ['desc', 'description', 'title', 'content']) || meta('og:description') || meta('description')
+    firstText(best, ['desc', 'description', 'title', 'content']) || heading || meta('og:description') || meta('description')
   const titleCandidate = meta('og:title') || description || document.title || '抖音视频'
   const title = titleCandidate.replace(/\s*[-|_]\s*抖音.*$/i, '').trim().slice(0, 120) || '抖音视频'
   const author =
     firstText(authorRecord, ['nickname', 'nickName', 'name', 'uniqueId', 'unique_id']) ||
+    meta('description').match(/ - (.{1,50})于\d{8}发布在抖音/u)?.[1] ||
     meta('article:author') ||
     null
   const coverUrls = [
     ...urlsFromValue(videoRecord?.cover),
     ...urlsFromValue(videoRecord?.originCover ?? videoRecord?.origin_cover),
     ...urlsFromValue(videoRecord?.dynamicCover ?? videoRecord?.dynamic_cover),
-    meta('og:image')
+    video?.poster || '', meta('og:image')
   ].filter(Boolean)
   const videoUrls = [
     ...urlsFromValue(videoRecord?.playAddr ?? videoRecord?.play_addr),
     ...urlsFromValue(videoRecord?.downloadAddr ?? videoRecord?.download_addr),
     ...urlsFromValue(best?.playAddr ?? best?.play_addr),
     meta('og:video:url'),
-    meta('og:video')
+    meta('og:video'),
+    video?.src || '',
+    ...(video ? Array.from(video.querySelectorAll('source[src]') as NodeListOf<Element>, node => node.getAttribute('src') ?? '') : [])
   ].filter(Boolean)
   const subtitles = extractDouyinSubtitles(best)
   return {
@@ -344,7 +358,7 @@ export const extractDouyinVideoFromHtml = (html: string, pageUrl: string): Douyi
       best?.createTime ?? best?.create_time ?? best?.publishTime ?? best?.publish_time ?? meta('article:published_time')
     ),
     coverUrl: coverUrls[0] ?? null,
-    videoUrl: videoUrls[0] ?? null,
+    videoUrl: videoUrls.find(isAllowedDouyinMediaUrl) ?? null,
     subtitles
   }
 }
@@ -386,6 +400,7 @@ const isAllowedDouyinMediaUrl = (value: string): boolean => {
       '.douyinpic.com',
       '.douyinvod.com',
       '.douyincdn.com',
+      '.zjcdn.com',
       '.byteimg.com',
       '.bytecdn.cn',
       '.bytedance.com',
@@ -407,8 +422,8 @@ const countWords = (text: string): number => {
 export const platformFromUrl = (url: string): SourcePlatform => {
   const hostname = new URL(url).hostname.toLocaleLowerCase()
   if (hostname === 'mp.weixin.qq.com' || hostname.endsWith('.weixin.qq.com')) return 'wechat'
-  if (hostname.includes('xiaohongshu.com') || hostname === 'xhslink.com') return 'xiaohongshu'
-  if (hostname.includes('douyin.com')) return 'douyin'
+  if (/(^|\.)(xiaohongshu\.com|rednote\.com|xhslink\.(com|cn))$/.test(hostname)) return 'xiaohongshu'
+  if (/(^|\.)(douyin|iesdouyin)\.com$/.test(hostname)) return 'douyin'
   return 'web'
 }
 
@@ -476,9 +491,6 @@ export class SourceService {
     const screenshotPath = join(directory, 'page.png')
 
     try {
-      await contents.savePage(originalPath, 'HTMLComplete')
-      await this.captureFullPage(contents, screenshotPath)
-      const savedRaw = readFileSync(originalPath, 'utf8')
       let liveRaw = ''
       try {
         liveRaw = await contents.executeJavaScriptInIsolatedWorld(1002, [
@@ -487,9 +499,25 @@ export class SourceService {
       } catch {
         liveRaw = ''
       }
-      const raw = liveRaw.length > savedRaw.length ? liveRaw : savedRaw
+      const social = ['douyin', 'xiaohongshu', 'wechat'].includes(source.platform)
+      // Social pages have hundreds of unrelated media assets. Persist the rendered
+      // document, then localize only the selected item's images/video below.
+      if (social && liveRaw) writeFileSync(originalPath, liveRaw, 'utf8')
+      else await contents.savePage(originalPath, 'HTMLComplete')
+      await this.captureFullPage(contents, screenshotPath)
+      const raw = liveRaw || readFileSync(originalPath, 'utf8')
       const pageUrl = contents.getURL() || source.url || 'https://invalid.local/'
+      const location = new URL(pageUrl)
+      if (social && platformFromUrl(pageUrl) !== source.platform) {
+        throw new Error('页面已跳离原平台，请返回分享的内容再保存。')
+      }
       if (source.platform === 'xiaohongshu') {
+        if (/website-login|\/login|\/error|\/captcha/i.test(location.pathname) || /<title[^>]*>\s*安全限制/u.test(raw)) {
+          throw new Error('小红书暂时限制访问此笔记。请在原网页检查是否需要登录，或换一条有效分享链接。')
+        }
+        if (!/\/(?:explore|discovery\/item|item)\/[\w-]+/i.test(location.pathname) && !location.searchParams.get('note_id')) {
+          throw new Error('分享链接没有打开具体笔记。请从小红书笔记页重新复制分享链接。')
+        }
         return await this.archiveXiaohongshuSource({
           source,
           contents,
@@ -503,6 +531,14 @@ export class SourceService {
         })
       }
       if (source.platform === 'douyin') {
+        const videoId = (url: URL) => url.pathname.match(/\/video\/(\d+)/)?.[1] || url.searchParams.get('modal_id')
+        const expected = source.url && videoId(new URL(source.url))
+        if (expected && expected !== videoId(location)) {
+          throw new Error('抖音跳转到了其他视频。为避免知识卡引用错误，未保存推荐内容。')
+        }
+        if (!/\/video\/\d+/.test(location.pathname) && !location.searchParams.get('modal_id')) {
+          throw new Error('当前不是抖音视频详情页，请先在原网页打开分享的视频。')
+        }
         return await this.archiveDouyinSource({
           source,
           contents,
@@ -517,14 +553,24 @@ export class SourceService {
       }
       const dom = new JSDOM(raw, { url: pageUrl })
       this.prepareLazyImages(dom.window.document, pageUrl)
+      dom.window.document.querySelectorAll('script, style, noscript, template').forEach((element) => element.remove())
+      const wxBody = source.platform === 'wechat' ? dom.window.document.querySelector('#js_content') : null
       const parsed = new Readability(dom.window.document.cloneNode(true) as Document, {
         keepClasses: false,
         charThreshold: 120
       }).parse()
       const fallbackText = dom.window.document.body?.textContent?.replace(/\s+/g, ' ').trim() ?? ''
-      const title = parsed?.title?.trim() || dom.window.document.title.trim() || source.title
-      const text = parsed?.textContent?.trim() || fallbackText
-      const cleaned = this.cleanArticleHtml(parsed?.content || dom.window.document.body?.innerHTML || '', sourceId)
+      const title = (wxBody && dom.window.document.querySelector('#activity-name')?.textContent?.trim()) ||
+        parsed?.title?.trim() || dom.window.document.title.trim() || source.title
+      const text = wxBody?.textContent?.trim() || parsed?.textContent?.trim() || fallbackText
+      if (source.platform === 'wechat' && !wxBody && (text.length < 600 &&
+          /环境异常|完成验证后|访问过于频繁|该内容已被|内容已删除|请在微信客户端|安全验证|扫码登录|^PC Tab$/i.test(`${title} ${text}`.trim()))) {
+        throw new Error('公众号未返回正文，请在原网页完成验证并打开文章，再重新归档。')
+      }
+      if (!text && !dom.window.document.querySelector('article img, #js_content img')) {
+        throw new Error('页面尚未加载出正文，请等内容显示后重新归档。')
+      }
+      const cleaned = this.cleanArticleHtml(wxBody?.innerHTML || parsed?.content || dom.window.document.body?.innerHTML || '', sourceId)
       const localized = await this.localizeArticleImages(
         cleaned,
         sourceId,
@@ -551,7 +597,7 @@ export class SourceService {
       return this.database.getSourceDetail(sourceId) as SourceDetail
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
-      this.database.updateSource(sourceId, { status: 'failed', error: message })
+      this.database.updateSource(sourceId, { status: source.status === 'ready' ? 'ready' : 'failed', error: message })
       throw error
     }
   }
@@ -568,14 +614,17 @@ export class SourceService {
     screenshotPath: string
   }): Promise<SourceDetail> {
     const note = extractDouyinVideoFromHtml(input.raw, input.pageUrl)
+    if (/^PC Tab$/i.test(note.description) || /^PC Tab$/i.test(note.title)) {
+      throw new Error('视频文案还没有加载，请等原网页显示视频详情后重试。')
+    }
     const mediaDirectory = join(input.directory, 'media')
     mkdirSync(mediaDirectory, { recursive: true })
     const fetcher: typeof fetch = (url, init) => input.contents.session.fetch(url, init)
     const coverFilename = note.coverUrl
-      ? await this.downloadDouyinMedia(note.coverUrl, mediaDirectory, 'cover', input.pageUrl, fetcher, 'image')
+      ? await this.downloadDouyinMedia(note.coverUrl, mediaDirectory, 'cover', fetcher, 'image')
       : null
     const videoFilename = note.videoUrl
-      ? await this.downloadDouyinMedia(note.videoUrl, mediaDirectory, 'video', input.pageUrl, fetcher, 'video')
+      ? await this.downloadDouyinMedia(note.videoUrl, mediaDirectory, 'video', fetcher, 'video')
       : null
     const blockedText = `${note.title} ${note.description}`
     if (/验证码|安全验证|请完成下列验证|登录后查看/i.test(blockedText) && !videoFilename) {
@@ -596,7 +645,7 @@ export class SourceService {
         : '',
       transcript
         ? `<section><h2>页面字幕</h2>${this.textToHtml(transcript)}</section>`
-        : '<section><h2>视频字幕</h2><p class="source-notice">这个页面没有提供可保存的字幕。视频和文案已保留，可以结合视频向陪读 AI 提问。</p></section>',
+        : '<p class="source-notice">页面未提供可保存的字幕，AI 只能根据已提取的文字整理知识。</p>',
       videoFilename
         ? `<figure><video controls preload="metadata" poster="${coverFilename ? `zhiji-asset://source/${input.source.id}/media/${coverFilename}` : ''}" src="zhiji-asset://source/${input.source.id}/media/${videoFilename}"></video><figcaption>本地保存的视频</figcaption></figure>`
         : coverFilename
@@ -607,7 +656,7 @@ export class SourceService {
     const indexedText = [
       note.title,
       note.author ? `作者：${note.author}` : '',
-      note.description,
+      note.description === note.title ? '' : note.description,
       topics.length ? `话题：${topics.join(' ')}` : '',
       transcript ? `字幕：\n${transcript}` : ''
     ].filter(Boolean).join('\n\n')
@@ -634,7 +683,6 @@ export class SourceService {
     mediaUrl: string,
     destinationDirectory: string,
     basenameWithoutExtension: string,
-    referer: string,
     fetcher: typeof fetch,
     expected: 'image' | 'video'
   ): Promise<string | null> {
@@ -644,10 +692,8 @@ export class SourceService {
         redirect: 'follow',
         headers: {
           accept: expected === 'video' ? 'video/mp4,video/*;q=0.9,*/*;q=0.5' : 'image/avif,image/webp,image/*,*/*;q=0.5',
-          referer,
-          'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/130 Safari/537.36'
         },
-        signal: AbortSignal.timeout(120_000)
+        signal: AbortSignal.timeout(expected === 'video' ? 35000 : 10000)
       })
       if (!response.ok || !response.body) return null
       const contentLength = Number(response.headers.get('content-length') || 0)
@@ -709,7 +755,6 @@ export class SourceService {
         imageUrl,
         imagesDirectory,
         index + 1,
-        input.pageUrl,
         (url, init) => input.contents.session.fetch(url, init)
       )
       if (local) localImages.push(local)
@@ -745,7 +790,9 @@ export class SourceService {
         `<figure${imageTexts[index] ? ` data-image-text="${this.escapeHtml(imageTexts[index])}"` : ''}><img src="zhiji-asset://source/${input.source.id}/images/${encodeURIComponent(filename)}" alt="${this.escapeHtml(note.title)}，图片 ${index + 1}" loading="lazy"><figcaption>图片 ${index + 1} / ${localImages.length}</figcaption></figure>`
     )
     const articleDocument = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${this.escapeHtml(note.title)}</title></head><body><article>${bodyParts.join('')}${figures.join('')}</article></body></html>`
-    const indexedText = [note.title, note.author ? `作者：${note.author}` : '', description].filter(Boolean).join('\n\n')
+    const indexedText = [note.title, note.author ? `作者：${note.author}` : '', description,
+      ...imageTexts.map((text, index) => text ? `图 ${index + 1} 识别文字：${text}` : '')
+    ].filter(Boolean).join('\n\n')
     writeFileSync(input.articlePath, articleDocument, 'utf8')
     writeFileSync(input.textPath, indexedText, 'utf8')
     this.database.updateSource(input.source.id, {
@@ -769,7 +816,6 @@ export class SourceService {
     imageUrl: string,
     destinationDirectory: string,
     sequence: number,
-    referer: string,
     fetcher: typeof fetch = fetch
   ): Promise<string | null> {
     try {
@@ -778,10 +824,8 @@ export class SourceService {
         redirect: 'follow',
         headers: {
           accept: 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
-          referer,
-          'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/130 Safari/537.36'
         },
-        signal: AbortSignal.timeout(20_000)
+        signal: AbortSignal.timeout(12000)
       })
       if (!response.ok) return null
       const type = response.headers.get('content-type')?.split(';')[0].trim().toLocaleLowerCase() ?? ''
@@ -862,14 +906,16 @@ export class SourceService {
       kind: 'pdf',
       platform: 'paper',
       title: paper.title,
-      url: paper.landingUrl
+      url: paper.provider === 'local' ? undefined : paper.landingUrl
     })
     const directory = this.sourceDirectory(source.id)
     const pdfPath = join(directory, 'paper.pdf')
     writeFileSync(pdfPath, bytes)
 
     try {
-      const layout = await extractPaperLayout(pdfPath, directory)
+      const layout = await extractPaperLayout(pdfPath, directory, 2, {
+        ocrPage: this.ocr.available() ? (imagePath) => this.ocr.recognize(imagePath) : undefined
+      })
       if (!layout.blocks.length) throw new Error('没有识别到可翻译的论文正文；纯扫描论文暂不支持版面翻译')
 
       const text = layout.text
@@ -904,15 +950,32 @@ export class SourceService {
       throw new Error('没有找到论文原始 PDF')
     }
     const directory = this.sourceDirectory(sourceId)
-    const layout = await extractPaperLayout(source.originalPath, directory)
-    if (!layout.blocks.length) throw new Error('没有识别到可翻译的论文正文；纯扫描论文暂不支持版面翻译')
+    // Never discard a working page cache just because the layout engine needs an upgrade.
+    const staging = mkdtempSync(join(directory, '.layout-'))
+    let layout: Awaited<ReturnType<typeof extractPaperLayout>>
+    try {
+      layout = await extractPaperLayout(source.originalPath, staging, 2, {
+        ocrPage: this.ocr.available() ? (imagePath) => this.ocr.recognize(imagePath) : undefined
+      })
+      if (!layout.blocks.length) throw new Error('没有识别到可翻译的论文正文；请检查 PDF 是否损坏或是否允许文本识别')
+      const previous = this.database.getPaperReading(sourceId)
+      if (previous?.blocks.some((block) => block.chinese)) {
+        writeFileSync(join(directory, `${Date.now()}-previous-layout.json`), JSON.stringify(previous))
+      }
+      mkdirSync(join(directory, 'paper-pages'), { recursive: true })
+      for (const page of layout.pages) {
+        renameSync(join(staging, page.imageAsset), join(directory, page.imageAsset))
+      }
+    } finally {
+      rmSync(staging, { recursive: true, force: true })
+    }
     const textPath = join(directory, 'article.txt')
     const articlePath = join(directory, 'article.html')
     writeFileSync(textPath, layout.text, 'utf8')
     writeFileSync(articlePath, this.textToHtml(layout.text), 'utf8')
     for (const generated of ['translated.pdf', 'translated.html']) {
       const path = join(directory, generated)
-      if (existsSync(path)) unlinkSync(path)
+      if (existsSync(path)) renameSync(path, join(directory, `${Date.now()}-previous-${generated}`))
     }
     this.database.updateSource(sourceId, {
       archivedHtmlPath: articlePath,
@@ -1027,16 +1090,27 @@ export class SourceService {
     const images = Array.from(dom.window.document.querySelectorAll('main img')) as HTMLImageElement[]
     const directory = join(this.sourceDirectory(sourceId), 'images')
     mkdirSync(directory, { recursive: true })
-    let sequence = 0
+    const targets = new Map<string, HTMLImageElement[]>()
     for (const image of images.slice(0, 60)) {
       const current = image.getAttribute('src')?.trim() ?? ''
       if (!/^https?:\/\//i.test(current)) continue
-      const local = await this.downloadArticleImage(current, directory, sequence + 1, pageUrl, fetcher)
-      if (!local) continue
-      sequence += 1
-      image.setAttribute('src', `zhiji-asset://source/${sourceId}/images/${encodeURIComponent(local)}`)
-      image.removeAttribute('srcset')
+      targets.set(current, [...(targets.get(current) ?? []), image])
     }
+    const entries = [...targets]
+    let next = 0
+    const worker = async (): Promise<void> => {
+      while (next < entries.length) {
+        const index = next++
+        const [url, tags] = entries[index]
+        const local = await this.downloadArticleImage(url, directory, index + 1, fetcher)
+        if (!local) continue
+        for (const image of tags) {
+          image.setAttribute('src', `zhiji-asset://source/${sourceId}/images/${encodeURIComponent(local)}`)
+          image.removeAttribute('srcset')
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(4, entries.length) }, worker))
     return dom.window.document.querySelector('main')?.innerHTML ?? html
   }
 
@@ -1044,7 +1118,6 @@ export class SourceService {
     imageUrl: string,
     destinationDirectory: string,
     sequence: number,
-    referer: string,
     fetcher: typeof fetch
   ): Promise<string | null> {
     try {
@@ -1057,10 +1130,8 @@ export class SourceService {
         redirect: 'follow',
         headers: {
           accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
-          referer,
-          'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/130 Safari/537.36'
         },
-        signal: AbortSignal.timeout(25_000)
+        signal: AbortSignal.timeout(12000)
       })
       if (!response.ok) return null
       const maximumBytes = 25 * 1024 * 1024

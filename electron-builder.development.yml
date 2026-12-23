@@ -12,6 +12,8 @@ files:
 extraResources:
   - from: native/bin/zhiji-ocr
     to: native/zhiji-ocr
+  - from: native/bin/zhiji-speech
+    to: native/zhiji-speech
 mac:
   icon: assets/app-icon.icns
   category: public.app-category.education
@@ -20,5 +22,10 @@ mac:
     - zip
   hardenedRuntime: true
   gatekeeperAssess: false
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.plist
+  extendInfo:
+    NSMicrophoneUsageDescription: 知迹使用麦克风，将你的语音转换为提问文字。
+    NSSpeechRecognitionUsageDescription: 知迹使用 macOS 语音识别，将你的语音转换为提问文字。
 dmg:
   title: 知迹开发版 ${version}

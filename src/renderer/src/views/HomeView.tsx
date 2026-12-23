@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import {
+  AlertCircle,
   ArrowRight,
   BookOpenText,
   Download,
@@ -8,6 +9,7 @@ import {
   ImagePlus,
   Link2,
   LoaderCircle,
+  RotateCcw,
   Search,
   Sparkles
 } from 'lucide-react'
@@ -38,6 +40,10 @@ export function HomeView({ onOpenSource, onOpenCard, onOpenLibrary, onReview, no
   const [paperQuery, setPaperQuery] = useState('')
   const [paperResults, setPaperResults] = useState<PaperSearchResult[]>([])
   const [paperSearching, setPaperSearching] = useState(false)
+  const [paperSearchNotice, setPaperSearchNotice] = useState<{
+    tone: 'neutral' | 'error'
+    message: string
+  } | null>(null)
   const [paperImportingId, setPaperImportingId] = useState<string | null>(null)
 
   const load = useCallback(async () => {
@@ -79,10 +85,10 @@ export function HomeView({ onOpenSource, onOpenCard, onOpenLibrary, onReview, no
     }
   }
 
-  const importFiles = async (): Promise<void> => {
+  const importFiles = async (asPaper = false): Promise<void> => {
     setImporting(true)
     try {
-      const imports = await window.zhiji.importFiles()
+      const imports = asPaper ? [await window.zhiji.importLocalPaper()].filter((item) => item !== null) : await window.zhiji.importFiles()
       if (imports.length === 0) return
       const warnings = imports.map((item) => item.warning).filter(Boolean)
       notify(warnings[0] || `已导入 ${imports.length} 个信息源`, warnings.length ? 'neutral' : 'success')
@@ -98,12 +104,19 @@ export function HomeView({ onOpenSource, onOpenCard, onOpenLibrary, onReview, no
   const searchPapers = async (): Promise<void> => {
     if (!paperQuery.trim() || paperSearching) return
     setPaperSearching(true)
+    setPaperSearchNotice(null)
+    setPaperResults([])
     try {
       const next = await window.zhiji.searchPapers(paperQuery)
       setPaperResults(next)
-      if (!next.length) notify('没有找到匹配论文，可以尝试输入完整标题或作者名', 'neutral')
-    } catch (error) {
-      notify(errorMessage(error), 'error')
+      if (!next.length) {
+        setPaperSearchNotice({ tone: 'neutral', message: '没有找到匹配论文，试试完整标题或作者名。' })
+      }
+    } catch {
+      setPaperSearchNotice({
+        tone: 'error',
+        message: '暂时无法连接论文索引。可以稍后重试，或直接导入已下载的 PDF。'
+      })
     } finally {
       setPaperSearching(false)
     }
@@ -212,23 +225,47 @@ export function HomeView({ onOpenSource, onOpenCard, onOpenLibrary, onReview, no
                 <h2 id="paper-search-title">搜索并精读论文</h2>
                 <p>从 OpenAlex 与 arXiv 查找开放论文，下载后在本地进行双语阅读。</p>
               </div>
+              <button type="button" className="button ghost compact" style={{ marginLeft: 'auto' }}
+                disabled={importing} onClick={() => void importFiles(true)}>
+                {importing ? <LoaderCircle className="spin" size={15} /> : <FilePlus2 size={15} />} 导入论文 PDF
+              </button>
             </div>
             <div className="paper-search-entry">
               <Search size={17} />
               <input
                 value={paperQuery}
-                onChange={(event) => setPaperQuery(event.target.value)}
+                onChange={(event) => {
+                  setPaperQuery(event.target.value)
+                  setPaperSearchNotice(null)
+                }}
                 onKeyDown={(event) => {
                   if (event.key === 'Enter') void searchPapers()
                 }}
-                placeholder="输入论文标题、作者或关键词，例如 Speculative Decoding DEL"
+                placeholder="论文标题、作者、关键词，或直接粘贴 arXiv 编号 / 链接"
                 aria-label="搜索论文"
+                aria-describedby={paperSearchNotice ? 'paper-search-notice' : undefined}
               />
               <button className="button primary compact" onClick={() => void searchPapers()} disabled={paperSearching || !paperQuery.trim()}>
                 {paperSearching ? <LoaderCircle className="spin" size={15} /> : <Search size={15} />}
                 搜索论文
               </button>
             </div>
+            {paperSearchNotice && (
+              <div
+                id="paper-search-notice"
+                className={`paper-search-notice ${paperSearchNotice.tone}`}
+                role={paperSearchNotice.tone === 'error' ? 'alert' : 'status'}
+              >
+                <AlertCircle size={15} aria-hidden="true" />
+                <span>{paperSearchNotice.message}</span>
+                {paperSearchNotice.tone === 'error' && (
+                  <button type="button" onClick={() => void searchPapers()} disabled={paperSearching}>
+                    <RotateCcw size={13} aria-hidden="true" />
+                    重试
+                  </button>
+                )}
+              </div>
+            )}
             {paperResults.length > 0 && (
               <div className="paper-results" aria-label="论文搜索结果">
                 {paperResults.map((paper) => (
@@ -267,6 +304,13 @@ export function HomeView({ onOpenSource, onOpenCard, onOpenLibrary, onReview, no
               <ArrowRight size={18} />
             </button>
           )}
+
+          {!!dashboard?.studySteps.length && <section className="study-next" aria-label="接下来学什么">
+            <h2>接下来学什么</h2>
+            {dashboard.studySteps.map(step => <button key={step.cardId} onClick={() => onOpenCard(step.cardId)}>
+              <span>{step.kind}</span><strong>{step.title}</strong><small>{step.reason}</small><ArrowRight size={15} />
+            </button>)}
+          </section>}
 
           <div className="home-columns">
             <section className="recent-section">

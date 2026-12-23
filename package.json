@@ -14,11 +14,14 @@
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:e2e": "playwright test",
+    "test:e2e": "pnpm build && playwright test",
     "pack:development": "electron-builder --mac --dir --config electron-builder.development.yml",
+    "course": "electron . --course-demo --skip-background",
+    "pack:course": "electron-builder --mac --dir --config electron-builder.course.yml",
     "native:icon": "node scripts/build-icon.mjs",
     "native:ocr": "node scripts/build-ocr.mjs",
-    "dist": "pnpm native:icon && pnpm native:ocr && pnpm build && electron-builder --mac"
+    "native:speech": "node scripts/build-speech.mjs",
+    "dist": "pnpm native:icon && pnpm native:ocr && pnpm native:speech && pnpm build && electron-builder --mac"
   },
   "dependencies": {
     "@mozilla/readability": "latest",
@@ -27,6 +30,7 @@
     "dompurify": "latest",
     "extract-zip": "latest",
     "jsdom": "latest",
+    "katex": "^0.18.4",
     "lucide-react": "latest",
     "openai": "latest",
     "pdfjs-dist": "latest",
@@ -34,16 +38,20 @@
     "react": "latest",
     "react-dom": "latest",
     "react-markdown": "latest",
+    "rehype-katex": "^7.0.1",
     "remark-gfm": "latest",
+    "remark-math": "^6.0.0",
     "sanitize-html": "latest",
     "zod": "latest"
   },
   "devDependencies": {
     "@electron-toolkit/tsconfig": "latest",
+    "@openai/codex-sdk": "^0.147.0",
     "@playwright/test": "latest",
     "@testing-library/jest-dom": "latest",
     "@testing-library/react": "latest",
     "@types/archiver": "latest",
+    "@types/katex": "^0.16.8",
     "@types/node": "latest",
     "@types/qrcode": "^1.5.6",
     "@types/react": "latest",
@@ -69,6 +77,10 @@
       {
         "from": "native/bin/zhiji-ocr",
         "to": "native/zhiji-ocr"
+      },
+      {
+        "from": "native/bin/zhiji-speech",
+        "to": "native/zhiji-speech"
       }
     ],
     "mac": {
@@ -79,7 +91,13 @@
         "zip"
       ],
       "hardenedRuntime": true,
-      "gatekeeperAssess": false
+      "gatekeeperAssess": false,
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.plist",
+      "extendInfo": {
+        "NSMicrophoneUsageDescription": "知迹使用麦克风，将你的语音转换为提问文字。",
+        "NSSpeechRecognitionUsageDescription": "知迹使用 macOS 语音识别，将你的语音转换为提问文字。"
+      }
     },
     "dmg": {
       "title": "知迹 ${version}"

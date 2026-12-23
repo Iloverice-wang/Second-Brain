@@ -1,5 +1,7 @@
 import ReactMarkdown, { defaultUrlTransform } from 'react-markdown'
+import rehypeKatex from 'rehype-katex'
 import remarkGfm from 'remark-gfm'
+import remarkMath from 'remark-math'
 import { toKnowledgeMarkdown } from '../../../shared/knowledge-body'
 import { parseKnowledgeImageUrl } from '../../../shared/knowledge-media'
 
@@ -42,7 +44,8 @@ export function KnowledgeBodyView({ body, compact = false }: Props) {
   return (
     <div className={`knowledge-markdown${compact ? ' compact' : ''}`}>
       <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
+        remarkPlugins={[remarkGfm, remarkMath]}
+        rehypePlugins={[rehypeKatex]}
         urlTransform={(url) => url.startsWith('zhiji-asset:') ? url : defaultUrlTransform(url)}
         components={{
           img: ({ src, alt, title }) => <KnowledgeImage src={src} alt={alt} title={title} />,

@@ -52,11 +52,13 @@ export default function App() {
   }, [])
 
   const openSource = useCallback((source: Source | string, quote: string | null = null) => {
-    setActiveSourceId(typeof source === 'string' ? source : source.id)
+    const id = typeof source === 'string' ? source : source.id
+    setActiveSourceId(id)
+    void window.zhiji.recordReading(id).catch(() => notify('本次阅读记录未保存', 'error'))
     setActiveSourceQuote(quote)
     setActiveCardId(null)
     setRoute('learn')
-  }, [])
+  }, [notify])
 
   const openCard = useCallback((card: KnowledgeCard | string) => {
     setActiveCardId(typeof card === 'string' ? card : card.id)

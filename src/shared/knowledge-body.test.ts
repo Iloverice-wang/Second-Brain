@@ -3,6 +3,7 @@ import {
   formatKnowledgeBody,
   mergeKnowledgeBodies,
   mergeKnowledgeMarkdown,
+  normalizeKnowledgeMath,
   parseKnowledgeBody,
   toKnowledgeMarkdown
 } from './knowledge-body'
@@ -47,6 +48,7 @@ describe('knowledge body format', () => {
     const markdown = 'Transformer 使用多头注意力。\n\n![Transformer 架构](zhiji-asset://source/source-1/transformer.png)'
     expect(toKnowledgeMarkdown(markdown)).toBe(markdown)
     expect(mergeKnowledgeMarkdown('已有解释。', '新的补充。')).toBe('已有解释。\n\n新的补充。')
+    expect(mergeKnowledgeMarkdown('已有解释。', '已有解释。\n\n新的补充。')).toBe('已有解释。\n\n新的补充。')
   })
 
   it('round-trips a cropped local paper figure URL', () => {
@@ -62,5 +64,17 @@ describe('knowledge body format', () => {
       assetUrl: 'zhiji-asset://source/source-1/page-4.png',
       crop: { x: 12.5, y: 100, width: 500, height: 240, pageWidth: 612, pageHeight: 792 }
     })
+  })
+
+  it('normalizes legacy academic math delimiters for Markdown rendering', () => {
+    expect(normalizeKnowledgeMath('损失为 \\(L=-\\log p(y)\\)。\\[A_t=\\epsilon\\]')).toBe(
+      '损失为 $L=-\\log p(y)$。\n\n$$\nA_t=\\epsilon\n$$'
+    )
+    expect(normalizeKnowledgeMath('交叉熵为：L = -log p(y_true)。')).toBe(
+      '交叉熵为：$L = -log p(y_true)$。'
+    )
+    expect(normalizeKnowledgeMath('说明：this is ordinary English text。')).toBe(
+      '说明：this is ordinary English text。'
+    )
   })
 })

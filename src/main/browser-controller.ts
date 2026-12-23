@@ -16,9 +16,14 @@ export class BrowserController {
   private visible = false
   private loadingUrl: string | null = null
   private loadPromise: Promise<void> | null = null
-  private bounds: Rectangle = { x: 260, y: 96, width: 760, height: 700 }
+  private currentSourceId: string | null = null
+  private rendererBounds: Rectangle = { x: 260, y: 96, width: 760, height: 700 }
+  private zoomFactor = 1
 
-  constructor(private window: BrowserWindow) {
+  constructor(
+    private window: BrowserWindow,
+    private onZoomShortcut?: (scale: number) => void
+  ) {
     const sourceSession = session.fromPartition('persist:source-browser')
     sourceSession.setPermissionCheckHandler(() => false)
     sourceSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
@@ -34,12 +39,25 @@ export class BrowserController {
         webSecurity: true,
         allowRunningInsecureContent: false,
         partition: 'persist:source-browser',
+        backgroundThrottling: process.env.NODE_ENV !== 'test',
         spellcheck: true
       }
     })
     view.setBackgroundColor('#f4f1e9')
-    view.setBounds(this.bounds)
+    view.webContents.setZoomFactor(this.zoomFactor)
+    view.setBounds(this.scaledBounds())
     view.setVisible(false)
+    view.webContents.on('before-input-event', (event, input) => {
+      if (input.type !== 'keyDown' || (!input.meta && !input.control)) return
+      const key = input.key.toLocaleLowerCase()
+      let next: number | null = null
+      if (key === '+' || key === '=' || input.code === 'NumpadAdd') next = this.zoomFactor + 0.1
+      else if (key === '-' || key === '_' || input.code === 'NumpadSubtract') next = this.zoomFactor - 0.1
+      else if (key === '0' || input.code === 'Numpad0') next = 1
+      if (next === null) return
+      event.preventDefault()
+      this.onZoomShortcut?.(next)
+    })
     view.webContents.setWindowOpenHandler(({ url }) => {
       if (isSafeNavigation(url)) void view.webContents.loadURL(url)
       return { action: 'deny' }
@@ -67,19 +85,37 @@ export class BrowserController {
       : source.url
     if (!targetUrl) throw new Error('这个信息源没有可打开的原始内容')
     const view = this.ensureView()
-    if (view.webContents.getURL() !== targetUrl) {
+    if (this.currentSourceId !== source.id || !view.webContents.getURL()) {
+      this.currentSourceId = source.id
       if (!this.loadPromise || this.loadingUrl !== targetUrl) {
         this.loadingUrl = targetUrl
-        this.loadPromise = view.webContents.loadURL(targetUrl).finally(() => {
+        // Video playback and trackers can keep did-stop-loading pending indefinitely.
+        // Only wait for the main document. The renderer waits for the shared item.
+        const contents = view.webContents
+        const ready = new Promise<void>((resolve, reject) => {
+          const cleanup = () => {
+            clearTimeout(timer)
+            contents.off('dom-ready', loaded)
+          }
+          const loaded = () => { cleanup(); resolve() }
+          const timer = setTimeout(() => {
+            cleanup()
+            reject(new Error('网页加载超时，请检查网络后刷新原网页'))
+          }, 25000)
+          contents.once('dom-ready', loaded)
+          contents.loadURL(targetUrl).then(loaded, error => { cleanup(); reject(error) })
+        })
+        this.loadPromise = ready.finally(() => {
+          if (this.loadingUrl !== targetUrl) return
           this.loadPromise = null
           this.loadingUrl = null
         })
       }
-      await this.loadPromise
     }
-    view.setBounds(this.bounds)
+    view.setBounds(this.scaledBounds())
     view.setVisible(true)
     this.visible = true
+    if (this.loadPromise) await this.loadPromise
     return this.state()
   }
 
@@ -89,14 +125,28 @@ export class BrowserController {
   }
 
   setBounds(input: Rectangle): void {
-    const bounds = {
+    this.rendererBounds = {
       x: Math.max(0, Math.round(input.x)),
       y: Math.max(0, Math.round(input.y)),
       width: Math.max(100, Math.round(input.width)),
       height: Math.max(100, Math.round(input.height))
     }
-    this.bounds = bounds
-    if (this.visible) this.view?.setBounds(bounds)
+    if (this.visible) this.view?.setBounds(this.scaledBounds())
+  }
+
+  setZoomFactor(value: number): void {
+    this.zoomFactor = Math.max(0.9, Math.min(value, 1.4))
+    this.view?.webContents.setZoomFactor(this.zoomFactor)
+    if (this.visible) this.view?.setBounds(this.scaledBounds())
+  }
+
+  private scaledBounds(): Rectangle {
+    return {
+      x: Math.round(this.rendererBounds.x * this.zoomFactor),
+      y: Math.round(this.rendererBounds.y * this.zoomFactor),
+      width: Math.max(100, Math.round(this.rendererBounds.width * this.zoomFactor)),
+      height: Math.max(100, Math.round(this.rendererBounds.height * this.zoomFactor))
+    }
   }
 
   state(): BrowserState {
@@ -139,11 +189,9 @@ export class BrowserController {
     return typeof result === 'string' ? result : ''
   }
 
-  async waitUntilReady(): Promise<void> {
+  async waitUntilReady(sourceId: string): Promise<void> {
     if (this.loadPromise) await this.loadPromise
-    const contents = this.view?.webContents
-    if (!contents || !contents.isLoading()) return
-    await new Promise<void>((resolve) => contents.once('did-stop-loading', () => resolve()))
+    if (this.currentSourceId !== sourceId) throw new Error('已切换信息源，请回到原网页再归档')
   }
 
   webContents() {

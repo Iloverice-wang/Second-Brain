@@ -2,6 +2,7 @@ node_modules/
 out/
 dist/
 dist-development/
+dist-course/
 release/
 *.app/
 *.app.backup-*/
@@ -21,3 +22,4 @@ native/bin/
 *.zhiji-backup
 .idea/
 .vscode/
+course-results/

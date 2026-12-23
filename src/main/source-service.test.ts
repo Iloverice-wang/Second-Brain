@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -15,12 +15,45 @@ afterEach(() => {
   for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true })
 })
 
+it('preserves the previous page and article when a layout upgrade fails', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'zhiji-layout-'))
+  directories.push(root)
+  const database = new ZhijiDatabase(join(root, 'test.sqlite'))
+  const service = new SourceService(database, { available: () => false } as never, join(root, 'sources'))
+  const source = database.createSource({ kind: 'pdf', platform: 'paper', title: 'Fixture' })
+  const directory = service.sourceDirectory(source.id)
+  mkdirSync(join(directory, 'paper-pages'))
+  const cached = join(directory, 'paper-pages/page-001.png')
+  writeFileSync(cached, 'cached page')
+  writeFileSync(join(directory, 'article.txt'), 'cached text')
+  database.updateSource(source.id, { originalPath: join(directory, 'absent.pdf') })
+  await expect(service.preparePaperLayout(source.id)).rejects.toThrow()
+  expect(readFileSync(cached, 'utf8')).toBe('cached page')
+  expect(readFileSync(join(directory, 'article.txt'), 'utf8')).toBe('cached text')
+  expect(readdirSync(directory).some((name) => name.startsWith('.layout-'))).toBe(false)
+  database.close()
+})
+
 describe('source platform detection', () => {
+  it('prefers the shared item over richer recommended posts', () => {
+    const xhs = JSON.stringify([
+      { noteId: 'other', desc: '推荐笔记', imageList: ['https://example.com/a.jpg'] },
+      { noteId: 'exact', desc: '分享笔记' }
+    ])
+    const dy = JSON.stringify([
+      { awemeId: '998', desc: '推荐视频', video: { playAddr: 'https://example.com/movie.mp4' } },
+      { awemeId: '123', desc: '目标视频' }
+    ])
+    expect(extractXiaohongshuNoteFromHtml(`<script>${xhs}</script>`, 'https://www.xiaohongshu.com/explore/exact').description).toBe('分享笔记')
+    expect(extractDouyinVideoFromHtml(`<script>${dy}</script>`, 'https://www.douyin.com/video/123').description).toBe('目标视频')
+  })
   it('recognizes the supported Chinese source platforms', () => {
     expect(platformFromUrl('https://mp.weixin.qq.com/s/example')).toBe('wechat')
     expect(platformFromUrl('https://www.xiaohongshu.com/explore/example')).toBe('xiaohongshu')
     expect(platformFromUrl('https://www.douyin.com/video/example')).toBe('douyin')
     expect(platformFromUrl('https://example.com/article')).toBe('web')
+    expect(platformFromUrl('https://douyin.com.example.com/video')).toBe('web')
+    expect(platformFromUrl('https://www.xhslink.com/a/note')).toBe('xiaohongshu')
   })
 
   it('accepts the full share text copied from Xiaohongshu', () => {
@@ -110,11 +143,41 @@ describe('generic web article archive', () => {
     expect(archived.html.match(/zhiji-asset:\/\/source\//g)).toHaveLength(2)
     expect(archived.html).not.toContain('mmbiz.qpic.cn')
     expect(readdirSync(join(root, 'sources', imported.source.id, 'images')).sort()).toEqual(['01.png', '02.jpg'])
+    const blocked = '<html><body>当前环境异常，请完成验证后继续访问</body></html>'
+    contents.savePage.mockImplementation(async (path: string) => {
+      await import('node:fs/promises').then((fs) => fs.writeFile(path, blocked))
+    })
+    contents.executeJavaScriptInIsolatedWorld.mockResolvedValue(blocked)
+    await expect(service.archiveWebSource(imported.source.id, contents as never)).rejects.toThrow(/公众号未返回正文/)
+    expect(database.getSourceDetail(imported.source.id)?.content).toContain('并行草稿生成')
     database.close()
   })
 })
 
 describe('Douyin video extraction', () => {
+  it('rejects a redirect to a recommended video even if the player is populated', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'zhiji-wrong-video-'))
+    directories.push(root)
+    const db = new ZhijiDatabase(join(root, 'test.sqlite'))
+    const service = new SourceService(db, { available: () => false } as never, join(root, 'sources'))
+    const { source } = service.createWebSource('https://www.douyin.com/video/123')
+    const contents = {
+      getURL: () => 'https://www.douyin.com/jingxuan?modal_id=456',
+      executeJavaScriptInIsolatedWorld: async () => '<h1>推荐内容</h1>',
+      capturePage: async () => ({ toPNG: () => Buffer.from('png') })
+    }
+    await expect(service.archiveWebSource(source.id, contents as never)).rejects.toThrow(/其他视频/)
+    expect(db.getSource(source.id)?.status).toBe('failed')
+    db.close()
+  })
+
+  it('uses the detail heading instead of unrelated page configuration', () => {
+    const html = '<script>{"title":"PC Tab"}</script><main data-e2e="video-detail"><h1>模型训练</h1><video><source src="https://v5.zjcdn.com/a.mp4"></video></main>'
+    expect(extractDouyinVideoFromHtml(html, 'https://www.douyin.com/video/123')).toMatchObject({
+      description: '模型训练', videoUrl: 'https://v5.zjcdn.com/a.mp4'
+    })
+  })
+
   it('extracts description, author, cover, video, publish time, and captions', () => {
     const state = {
       aweme_detail: {
@@ -274,6 +337,8 @@ describe('Xiaohongshu note extraction', () => {
       status: 'ready'
     })
     expect(archived.content).toContain('正文会进入全文搜索')
+    expect(database.search('DSpark')[0].id).toBe(imported.source.id)
+    expect(database.search('全文搜索')[0].id).toBe(imported.source.id)
     expect(archived.html).toContain(`zhiji-asset://source/${imported.source.id}/images/01.jpg`)
     expect(archived.html).toContain(`zhiji-asset://source/${imported.source.id}/images/02.webp`)
     expect(archived.html).toContain('data-image-text="DSpark Parallel Block Sequential Block architecture"')

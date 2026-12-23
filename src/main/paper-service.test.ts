@@ -1,5 +1,6 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AiService } from './ai-service'
@@ -14,6 +15,46 @@ afterEach(() => {
 })
 
 describe('PaperService', () => {
+  it('adds local support without losing an older library’s translated arXiv paper', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'zhiji-legacy-'))
+    directories.push(directory)
+    const path = join(directory, 'test.sqlite')
+    new ZhijiDatabase(path).close()
+    const legacy = new DatabaseSync(path)
+    const schema = legacy.prepare("SELECT sql FROM sqlite_master WHERE name = 'paper_metadata'").get()
+    legacy.exec('DROP TABLE paper_metadata')
+    legacy.exec(String(schema?.sql).replace(", 'local'", ''))
+    legacy.close()
+    const db = new ZhijiDatabase(path)
+    const service = new PaperService(db, {} as SourceService, {} as AiService)
+    const [paper] = await service.search('2504.05598v2')
+    const old = db.createSource({ title: 'Earlier', kind: 'pdf', platform: 'paper' })
+    db.savePaper({ sourceId: old.id, paper, blocks: [{ pageNumber: 1, english: 'A prior result.' }] })
+    db.setPaperBlockTranslation({ sourceId: old.id, index: 0, status: 'ready', chinese: '已有成果。', error: null })
+    const local = db.createSource({ title: 'New', kind: 'pdf', platform: 'paper' })
+    db.savePaper({ sourceId: local.id, paper: { ...paper, provider: 'local', providerId: 'local:example', arxivId: null },
+      blocks: [{ pageNumber: 1, english: 'New paper.' }] })
+    expect(db.getPaperReading(old.id)?.blocks[0].chinese).toBe('已有成果。')
+    expect(db.getPaperReading(local.id)?.blocks[0].english).toBe('New paper.')
+    expect(db.integrityCheck()).toBe(true)
+    db.close()
+  })
+
+  it.runIf(process.env.ZHIJI_TEST_PAPER_NETWORK === '1')('queries public paper metadata online', async () => {
+    const service = new PaperService({} as ZhijiDatabase, {} as SourceService, {} as AiService)
+    const results = await service.search('Attention Is All You Need')
+    expect(results[0]?.title.toLowerCase().trim()).toBe('attention is all you need')
+  }, 60_000)
+
+  it('accepts exact arXiv versions without contacting rate-limited search services', async () => {
+    const fetcher = vi.fn()
+    const service = new PaperService({} as ZhijiDatabase, {} as SourceService, {} as AiService, fetcher)
+    for (const query of ['2504.05598v2', 'arXiv:2504.05598v2', 'https://arxiv.org/pdf/2504.05598v2.pdf']) {
+      expect((await service.search(query))[0]?.pdfUrl).toBe('https://arxiv.org/pdf/2504.05598v2')
+    }
+    expect(fetcher).not.toHaveBeenCalled()
+  })
+
   it('falls back to the official arXiv Atom feed when OpenAlex is unavailable', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'zhiji-arxiv-'))
     directories.push(directory)
@@ -42,6 +83,8 @@ describe('PaperService', () => {
     )
 
     const papers = await service.search('DEL speculative decoding')
+    const request = vi.mocked(fetcher).mock.calls.find(([url]) => String(url).includes('/api/query'))
+    expect(new URL(String(request?.[0])).searchParams.get('search_query')).toBe('ti:"DEL speculative decoding"')
     expect(papers).toHaveLength(1)
     expect(papers[0]).toMatchObject({
       provider: 'arxiv',
@@ -50,6 +93,46 @@ describe('PaperService', () => {
       pdfUrl: 'https://arxiv.org/pdf/2504.05598v2',
       authors: ['Hossein Entezari Zarch']
     })
+    database.close()
+  })
+
+  it('falls back to the official arXiv search page when both APIs are rate limited', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'zhiji-arxiv-web-'))
+    directories.push(directory)
+    const database = new ZhijiDatabase(join(directory, 'test.sqlite'))
+    const html = `<!doctype html><html><body><ol>
+      <li class="arxiv-result">
+        <p class="list-title"><a href="https://arxiv.org/abs/2608.30935">arXiv:2608.30935</a>
+          <a href="https://arxiv.org/pdf/2608.30935">pdf</a></p>
+        <p class="title is-5"><span>LightNav</span>-0: Eliciting VLM Spatial Intelligence</p>
+        <p class="authors"><span>Authors:</span><a>Shaoan Wang</a><a>Aocheng Luo</a></p>
+        <p class="abstract"><span class="abstract-full">A compact generalist embodied navigation model. △ Less</span></p>
+        <p class="is-size-7"><span>Submitted</span> 31 August, 2026;</p>
+      </li>
+    </ol></body></html>`
+    const fetcher = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input)
+      if (url.includes('openalex')) return new Response('', { status: 429, headers: { 'retry-after': '60' } })
+      if (url.includes('/api/query')) return new Response('', { status: 429 })
+      if (url.includes('/search/')) return new Response(html, { headers: { 'content-type': 'text/html' } })
+      return new Response('', { status: 404 })
+    }) as unknown as typeof fetch
+    const service = new PaperService(database, {} as SourceService, {} as AiService, fetcher)
+
+    const papers = await service.search('LightNav')
+    expect(papers).toHaveLength(1)
+    expect(papers[0]).toMatchObject({
+      provider: 'arxiv',
+      providerId: 'arxiv:2608.30935',
+      title: 'LightNav-0: Eliciting VLM Spatial Intelligence',
+      authors: ['Shaoan Wang', 'Aocheng Luo'],
+      year: 2026,
+      pdfUrl: 'https://arxiv.org/pdf/2608.30935'
+    })
+    expect(fetcher).toHaveBeenCalledTimes(3)
+
+    await service.search('LightNav')
+    expect(fetcher).toHaveBeenCalledTimes(3)
     database.close()
   })
 
@@ -111,7 +194,7 @@ describe('PaperService', () => {
       return new Response('not found', { status: 404 })
     }) as unknown as typeof fetch
     const ai = {
-      hasApiKey: () => true,
+      isConfigured: () => true,
       startSourceKnowledgeDrafts: vi.fn(),
       translateAcademicParagraphs: vi.fn(async (paragraphs: Array<{ index: number; text: string }>) =>
         paragraphs.map((paragraph) => ({ index: paragraph.index, chinese: `严谨译文：${paragraph.text}` }))
@@ -154,12 +237,16 @@ describe('PaperService', () => {
       { timeout: 3_000 }
     )
     expect((await service.getReading(imported.source.id))?.blocks[0]?.chinese).toContain('严谨译文')
-    expect(ai.translateAcademicParagraphs).toHaveBeenCalledWith([{ index: 0, text: 'English source text' }])
+    expect(database.search('谨译')[0]).toMatchObject({ id: imported.source.id, metadata: '论文译文' })
+    expect(ai.translateAcademicParagraphs).toHaveBeenCalledWith([{ index: 0, text: 'English source text', kind: 'paragraph' }])
     expect(ai.startSourceKnowledgeDrafts).toHaveBeenCalledWith(imported.source.id)
     database.close()
   })
 
-  it('pauses on the exact failed paragraph until the reader explicitly retries', async () => {
+  it.each([
+    ['temporary provider failure', 2],
+    ['429 Too Many Requests', 1]
+  ] as const)('handles %s and waits for an explicit retry', async (failure, attempts) => {
     const directory = mkdtempSync(join(tmpdir(), 'zhiji-paper-retry-'))
     directories.push(directory)
     const database = new ZhijiDatabase(join(directory, 'test.sqlite'))
@@ -195,9 +282,9 @@ describe('PaperService', () => {
     })
     const translateAcademicParagraphs = vi
       .fn()
-      .mockRejectedValueOnce(new Error('temporary provider failure'))
+      .mockRejectedValueOnce(new Error(failure))
     const ai = {
-      hasApiKey: () => true,
+      isConfigured: () => true,
       translateAcademicParagraphs
     } as unknown as AiService
     const sources = {
@@ -211,11 +298,12 @@ describe('PaperService', () => {
       { timeout: 1_000 }
     )
     expect(database.getPaperReading(source.id)?.blocks[0]?.status).toBe('failed')
+    expect(database.getPaperReading(source.id)?.blocks[1]?.status).toBe(attempts === 1 ? 'idle' : 'failed')
 
     await service.getReading(source.id)
     await service.getReading(source.id)
     await new Promise((resolve) => setTimeout(resolve, 650))
-    expect(translateAcademicParagraphs).toHaveBeenCalledTimes(1)
+    expect(translateAcademicParagraphs).toHaveBeenCalledTimes(attempts)
 
     translateAcademicParagraphs.mockImplementation(async (paragraphs: Array<{ index: number; text: string }>) =>
       paragraphs.map((paragraph) => ({ index: paragraph.index, chinese: `译文：${paragraph.text}` }))
@@ -225,9 +313,9 @@ describe('PaperService', () => {
       () => expect(database.getPaperReading(source.id)?.translationStatus).toBe('ready'),
       { timeout: 2_000 }
     )
-    expect(translateAcademicParagraphs.mock.calls.slice(1).map(([paragraphs]) => paragraphs)).toEqual([
-      [{ index: 0, text: 'First paragraph' }],
-      [{ index: 1, text: 'Second paragraph' }]
+    expect(translateAcademicParagraphs.mock.calls.slice(attempts).map(([paragraphs]) => paragraphs)).toEqual([
+      [{ index: 0, text: 'First paragraph', kind: 'paragraph' }],
+      [{ index: 1, text: 'Second paragraph', kind: 'paragraph' }]
     ])
     database.close()
   })

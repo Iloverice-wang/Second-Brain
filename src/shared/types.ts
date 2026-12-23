@@ -3,6 +3,57 @@ export type SourcePlatform = 'wechat' | 'xiaohongshu' | 'douyin' | 'paper' | 'we
 export type SourceStatus = 'pending' | 'ready' | 'failed'
 export type CardDecision = 'create' | 'supplement'
 export type ReviewRating = 'forgot' | 'fuzzy' | 'remembered'
+export const relationNames = {
+  related: '相关概念', depends_on: '依赖', evolves_from: '演进自', uses: '使用', solves: '解决', compares: '对照', part_of: '属于'
+} as const
+export interface RelationEdit {
+  cardId: string
+  otherId: string
+  type: keyof typeof relationNames | null
+  evidence?: string
+  sourceId?: string
+  expectedEdgeId?: string | null
+}
+
+export interface CardVersion {
+  id: string
+  kind: 'create' | 'supplement' | 'refine' | 'legacy'
+  body: string
+  contribution: string | null
+  sourceId: string | null
+  sourceTitle: string | null
+  quote: string | null
+  createdAt: string
+}
+
+export interface EdgeHint {
+  from: string
+  to: string
+  otherTitle: string
+  type: NonNullable<RelationEdit['type']>
+  evidence: string
+  sourceId?: string
+  sourceTitle?: string
+  edgeId: string | null
+}
+
+export interface CardResearch {
+  versions: CardVersion[]
+  hints: EdgeHint[]
+}
+
+export type KnowledgePathStep = {
+  id: string
+  title: string
+  via: { type: NonNullable<RelationEdit['type']>; incoming: boolean; evidence: string | null } | null
+}
+
+export interface StudyStep {
+  cardId: string
+  title: string
+  kind: '巩固' | '前置' | '对照' | '延伸' | '近期阅读' | '研究方向'
+  reason: string
+}
 
 export interface Source {
   id: string
@@ -55,6 +106,9 @@ export interface CardRelation {
   title: string
   relationType: string
   weight: number
+  direction: 'incoming' | 'outgoing'
+  evidence?: string
+  evidenceSourceId?: string
 }
 
 export interface KnowledgeCardSummary {
@@ -62,8 +116,10 @@ export interface KnowledgeCardSummary {
   title: string
   aliases: string[]
   summary: string
+  knowledgePath: string[]
   learningCount: number
   sourceCount: number
+  relationCount: number
   nextReviewAt: string | null
   updatedAt: string
 }
@@ -85,6 +141,21 @@ export interface KnowledgeCardDraft {
   anchor: SourceAnchor | null
   suggestedExistingCardId: string | null
   suggestedExistingCardTitle: string | null
+  confidence: number
+}
+
+export interface CardBatch {
+  sourceId: string
+  changes: { decision: CardDecision; cardId?: string; draft: KnowledgeCardDraft }[]
+  // Omit for a chat save; [] means finish reading even if no cards were picked.
+  completeWith?: string[]
+}
+
+export interface KnowledgeCardRefinement {
+  cardId: string
+  baseRevision: number
+  body: string
+  relationTitles: string[]
   confidence: number
 }
 
@@ -110,6 +181,8 @@ export interface ReviewItem {
   card: KnowledgeCard
   question: string
   dueAt: string
+  intervals: Record<ReviewRating, number>
+  previous?: { question: string; answer: string; rating: ReviewRating; reviewedAt: string }
 }
 
 export interface SearchResult {
@@ -122,6 +195,7 @@ export interface SearchResult {
 }
 
 export interface DashboardData {
+  studySteps: StudyStep[]
   recentSources: Source[]
   recentCards: KnowledgeCardSummary[]
   dueReviews: KnowledgeCardSummary[]
@@ -170,7 +244,16 @@ export interface WeixinPairing {
   message: string | null
 }
 
+export type AiProvider = 'codex' | 'api'
+export type CodexReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh'
+export type CodexSpeed = 'standard' | 'fast'
+
 export interface AiSettings {
+  uiScale: number
+  provider: AiProvider
+  codexModel: string
+  codexReasoningEffort: CodexReasoningEffort
+  codexSpeed: CodexSpeed
   baseUrl: string
   model: string
   hasApiKey: boolean
@@ -202,6 +285,11 @@ export interface ChatRequest {
   sourceId: string | null
   question: string
   selectedText: string | null
+  history?: Array<{
+    role: 'user' | 'assistant'
+    content: string
+    quotedText?: string | null
+  }>
 }
 
 export interface ChatEvent {
@@ -216,7 +304,7 @@ export interface ImportResult {
   warning?: string
 }
 
-export type PaperProvider = 'openalex' | 'arxiv'
+export type PaperProvider = 'openalex' | 'arxiv' | 'local'
 
 export interface PaperSearchResult {
   provider: PaperProvider
@@ -244,6 +332,7 @@ export type PaperTranslationStatus =
 export interface PaperReadingBlock {
   index: number
   pageNumber: number
+  kind: 'paragraph' | 'equation' | 'caption'
   english: string
   chinese: string | null
   x: number
@@ -256,6 +345,41 @@ export interface PaperReadingBlock {
   textColor: string
   status: 'idle' | 'translating' | 'ready' | 'failed'
   error: string | null
+  /** Stable reading-order position emitted by the PDF layout pass. */
+  sourceOrder?: number
+}
+
+export interface PaperPageHeading {
+  text: string
+  level: 2 | 3
+  x: number
+  y: number
+  width: number
+  height: number
+  sourceOrder: number
+}
+
+export interface PaperPageVisual {
+  label: string
+  kind: 'figure' | 'table' | 'algorithm'
+  x: number
+  y: number
+  width: number
+  height: number
+  sourceOrder: number
+  hideCaption?: boolean
+  disableAutoTrim?: boolean
+  embeddedText?: boolean
+  inkAnchor?: 'top' | 'bottom'
+}
+
+export interface PaperPageCoverage {
+  eligibleCharacters: number
+  emittedCharacters: number
+  recoveredCharacters: number
+  ratio: number
+  usedOcr: boolean
+  warnings: string[]
 }
 
 export interface PaperLayoutPage {
@@ -263,10 +387,14 @@ export interface PaperLayoutPage {
   width: number
   height: number
   imageAsset: string
+  headings?: PaperPageHeading[]
+  visuals?: PaperPageVisual[]
+  coverage?: PaperPageCoverage
 }
 
 export interface PaperReadingData {
   sourceId: string
+  layoutVersion?: number
   provider: PaperProvider
   providerId: string
   title: string
@@ -311,6 +439,7 @@ export interface ZhijiApi {
   getSource(id: string): Promise<SourceDetail | null>
   createWebSource(url: string): Promise<ImportResult>
   importFiles(): Promise<ImportResult[]>
+  importLocalPaper(): Promise<ImportResult | null>
   searchPapers(query: string): Promise<PaperSearchResult[]>
   importPaper(paper: PaperSearchResult): Promise<ImportResult>
   getPaperReading(sourceId: string): Promise<PaperReadingData | null>
@@ -319,6 +448,12 @@ export interface ZhijiApi {
   removeSource(id: string): Promise<void>
   listCards(): Promise<KnowledgeCardSummary[]>
   getCard(id: string): Promise<KnowledgeCard | null>
+  cardResearch(id: string): Promise<CardResearch>
+  connectionPath(from: string, to: string): Promise<KnowledgePathStep[]>
+  recordReading(id: string): Promise<void>
+  updateCardKnowledgePath(input: { cardId: string; knowledgePath: string[] }): Promise<KnowledgeCard>
+  refineKnowledgeCard(input: { cardId: string }): Promise<KnowledgeCardRefinement>
+  applyKnowledgeCardRefinement(input: KnowledgeCardRefinement): Promise<KnowledgeCard>
   createCardDraft(input: {
     sourceId: string
     selectedText: string
@@ -341,22 +476,31 @@ export interface ZhijiApi {
     limit?: number
     interaction?: { question: string; answer: string; selectedText?: string | null }
   }): Promise<SourceKnowledgeDrafts>
+  editRelation(input: RelationEdit): Promise<KnowledgeCard>
   saveCardDraft(input: {
     decision: CardDecision
     cardId?: string
     draft: KnowledgeCardDraft
   }): Promise<KnowledgeCard>
   completeLearning(input: { sourceId: string; cardIds: string[] }): Promise<void>
+  confirmCards(input: CardBatch): Promise<KnowledgeCard[]>
   search(query: string): Promise<SearchResult[]>
   getReviewQueue(limit?: number): Promise<ReviewItem[]>
   submitReview(input: {
     cardId: string
+    dueAt: string
     rating: ReviewRating
     answer: string
     question: string
   }): Promise<ReviewItem | null>
   getSettings(): Promise<AiSettings>
+  setUiScale(scale: number): Promise<number>
+  onUiScaleChanged(callback: (scale: number) => void): () => void
   saveSettings(input: {
+    provider: AiProvider
+    codexModel: string
+    codexReasoningEffort: CodexReasoningEffort
+    codexSpeed: CodexSpeed
     baseUrl: string
     model: string
     apiKey?: string
@@ -371,6 +515,7 @@ export interface ZhijiApi {
   disconnectWeixin(): Promise<void>
   sendChat(input: ChatRequest): Promise<void>
   cancelChat(conversationId: string): Promise<void>
+  transcribeSpeech(audio: Uint8Array): Promise<string>
   onChatEvent(callback: (event: ChatEvent) => void): () => void
   showBrowser(sourceId: string, paperLanguage?: 'english' | 'chinese'): Promise<BrowserState>
   hideBrowser(): Promise<void>

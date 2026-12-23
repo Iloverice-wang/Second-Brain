@@ -29,7 +29,8 @@ export const extractBodyHtml = (html: string): string => {
 
 export const highlightKnowledgeTerms = (
   html: string,
-  terms: Array<{ id: string; title: string; aliases: string[] }>
+  terms: Array<{ id: string; title: string; aliases: string[] }>,
+  highlightedCardIds: Set<string> = new Set<string>()
 ): string => {
   if (!html || terms.length === 0) return extractBodyHtml(html)
   const document = new DOMParser().parseFromString(html, 'text/html')
@@ -48,24 +49,45 @@ export const highlightKnowledgeTerms = (
   for (const node of nodes) {
     const value = node.nodeValue ?? ''
     const lower = value.toLocaleLowerCase()
-    const match = termList.find((term) => lower.includes(term.label.toLocaleLowerCase()))
-    if (!match) continue
-    const index = lower.indexOf(match.label.toLocaleLowerCase())
+    const firstMatchByCard = new Map<string, { id: string; label: string; index: number }>()
+    for (const term of termList) {
+      if (highlightedCardIds.has(term.id)) continue
+      const index = lower.indexOf(term.label.toLocaleLowerCase())
+      if (index < 0) continue
+      const previous = firstMatchByCard.get(term.id)
+      if (!previous || index < previous.index || (index === previous.index && term.label.length > previous.label.length)) {
+        firstMatchByCard.set(term.id, { ...term, index })
+      }
+    }
+    const matches = [...firstMatchByCard.values()]
+      .sort((left, right) => left.index - right.index || right.label.length - left.label.length)
+      .filter((match, index, all) => {
+        const previous = all[index - 1]
+        return !previous || match.index >= previous.index + previous.label.length
+      })
+    if (!matches.length) continue
     const fragment = document.createDocumentFragment()
-    fragment.append(value.slice(0, index))
-    const mark = document.createElement('mark')
-    mark.className = 'knowledge-mark'
-    mark.dataset.cardId = match.id
-    mark.textContent = value.slice(index, index + match.label.length)
-    fragment.append(mark)
-    fragment.append(value.slice(index + match.label.length))
+    let cursor = 0
+    for (const match of matches) {
+      fragment.append(value.slice(cursor, match.index))
+      const mark = document.createElement('mark')
+      mark.className = 'knowledge-mark'
+      mark.dataset.cardId = match.id
+      mark.textContent = value.slice(match.index, match.index + match.label.length)
+      fragment.append(mark)
+      highlightedCardIds.add(match.id)
+      cursor = match.index + match.label.length
+    }
+    fragment.append(value.slice(cursor))
     node.replaceWith(fragment)
   }
   return document.body.innerHTML
 }
 
 export const errorMessage = (error: unknown): string => {
-  if (error instanceof Error) return error.message
-  if (typeof error === 'string') return error
+  if (error instanceof Error || typeof error === 'string') {
+    const message = typeof error === 'string' ? error : error.message
+    return message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '')
+  }
   return '发生了未知错误'
 }

@@ -1,0 +1,11 @@
+extends: ./electron-builder.development.yml
+appId: app.zhiji.desktop.course
+productName: 知迹课程版
+directories:
+  output: dist-course
+extraMetadata:
+  name: zhiji-course-demo
+  productName: 知迹课程版
+mac:
+  identity: '-'
+  hardenedRuntime: false

@@ -1,10 +1,13 @@
 import { JSDOM } from 'jsdom'
 import { existsSync } from 'node:fs'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
+import { readFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
 import type { ImportResult, PaperReadingData, PaperSearchResult } from '../shared/types'
 import { AiService } from './ai-service'
 import { ZhijiDatabase } from './database'
 import { SourceService } from './source-service'
+import { isTranslationProviderUnavailable } from '../shared/paper-translation'
 
 type Fetcher = typeof fetch
 type JsonRecord = Record<string, unknown>
@@ -80,6 +83,10 @@ const citationTokens = (value: string): string[] =>
 
 export class PaperService {
   private readonly searchCache = new Map<string, PaperSearchResult>()
+  private readonly imports = new Map<string, Promise<ImportResult>>()
+  private readonly paperSearchCache = new Map<string, { expiresAt: number; papers: PaperSearchResult[] }>()
+  private readonly paperSearches = new Map<string, Promise<PaperSearchResult[]>>()
+  private openAlexRetryAt = 0
   private readonly translationJobs = new Map<string, Promise<void>>()
   private readonly layoutJobs = new Map<string, Promise<void>>()
   private readonly translationTimers = new Map<string, ReturnType<typeof setTimeout>>()
@@ -94,6 +101,30 @@ export class PaperService {
   async search(query: string): Promise<PaperSearchResult[]> {
     const input = query.trim()
     if (input.length < 2) throw new Error('至少输入两个字符再搜索论文')
+    const direct = input.match(/^(?:(?:https?:\/\/)?(?:www\.)?arxiv\.org\/(?:abs|pdf)\/|arxiv:\s*)?(\d{4}\.\d{4,5}(?:v\d+)?)(?:\.pdf)?(?:[?#].*)?$/i)
+    if (direct) {
+      const id = direct[1].toLowerCase()
+      const paper: PaperSearchResult = {
+        provider: 'arxiv', providerId: `arxiv:${id}`, arxivId: id, title: `arXiv:${id}`,
+        authors: [], year: null, venue: 'arXiv', abstract: null, citationCount: 0, doi: null,
+        landingUrl: `https://arxiv.org/abs/${id}`, pdfUrl: `https://arxiv.org/pdf/${id}`, openAccess: true
+      }
+      this.searchCache.set(paper.providerId, paper)
+      return [paper]
+    }
+    const cacheKey = normalizeTitle(input)
+    const cached = this.paperSearchCache.get(cacheKey)
+    if (cached && cached.expiresAt > Date.now()) return cached.papers
+    const active = this.paperSearches.get(cacheKey)
+    if (active) return active
+    const request = this.performSearch(input, cached?.papers).finally(() => {
+      this.paperSearches.delete(cacheKey)
+    })
+    this.paperSearches.set(cacheKey, request)
+    return request
+  }
+
+  private async performSearch(input: string, stalePapers?: PaperSearchResult[]): Promise<PaperSearchResult[]> {
     const searches = await Promise.allSettled([
       this.searchOpenAlex(input),
       this.searchArxiv(input)
@@ -123,36 +154,106 @@ export class PaperService {
       .slice(0, 10)
     if (!papers.length) {
       const failures = searches.filter((entry) => entry.status === 'rejected') as PromiseRejectedResult[]
-      if (failures.length === searches.length) throw new Error(`论文检索暂时不可用：${errorMessage(failures[0]?.reason)}`)
+      if (failures.length === searches.length) {
+        if (stalePapers?.length) return stalePapers
+        throw new Error('论文搜索服务正在限流，请稍后重试，或直接导入已下载的 PDF')
+      }
     }
     for (const paper of papers) this.searchCache.set(paper.providerId, paper)
+    this.paperSearchCache.set(normalizeTitle(input), {
+      expiresAt: Date.now() + (papers.length ? 10 * 60_000 : 90_000),
+      papers
+    })
     return papers
+  }
+
+  async importLocalPaper(path: string): Promise<ImportResult> {
+    const bytes = await readFile(path)
+    if (!bytes.subarray(0, 1024).includes('%PDF-')) throw new Error('文件不是有效的 PDF')
+    const providerId = 'local:' + createHash('sha256').update(bytes).digest('hex')
+    const paper: PaperSearchResult = {
+      provider: 'local', providerId, title: basename(path).replace(/\.pdf$/i, ''), authors: [],
+      year: null, venue: '本地论文', abstract: null, landingUrl: '', pdfUrl: null,
+      doi: null, arxivId: null, citationCount: 0, openAccess: false
+    }
+    return this.once(providerId, async () => {
+      const existing = this.database.findPaperSource(providerId)
+      if (existing) return { source: existing, warning: '已打开相同的本地论文' }
+      return this.savePaper(paper, bytes)
+    })
+  }
+
+  private once(id: string, start: () => Promise<ImportResult>): Promise<ImportResult> {
+    const pending = this.imports.get(id)
+    if (pending) return pending
+    const job = start().finally(() => this.imports.delete(id))
+    this.imports.set(id, job)
+    return job
   }
 
   async importPaper(input: PaperSearchResult): Promise<ImportResult> {
     const paper = this.searchCache.get(input.providerId)
     if (!paper) throw new Error('这条论文结果已经过期，请重新搜索后再下载')
+    return this.once(paper.arxivId || paper.doi || paper.providerId, () => this.downloadPaper(paper))
+  }
+
+  private async downloadPaper(paper: PaperSearchResult): Promise<ImportResult> {
     const existing = this.database.findPaperSource(paper.providerId, paper.arxivId, paper.doi)
     if (existing) return { source: existing, warning: '这篇论文已经在第二大脑中，已直接为你打开' }
     if (!paper.pdfUrl) throw new Error('没有找到这篇论文的开放 PDF，可以改为手动导入本地 PDF')
 
-    const response = await this.fetcher(paper.pdfUrl, {
-      headers: {
-        accept: 'application/pdf',
-        'user-agent': 'Zhiji/0.1 academic-reader (local personal research)'
-      },
-      redirect: 'follow',
-      signal: AbortSignal.timeout(90_000)
-    })
-    if (!response.ok) throw new Error(`开放 PDF 下载失败（HTTP ${response.status}）`)
-    const declaredSize = Number(response.headers.get('content-length') ?? 0)
     const maximumSize = 80 * 1024 * 1024
-    if (declaredSize > maximumSize) throw new Error('PDF 超过 80 MB，请先下载到本地后再手动导入')
-    const bytes = new Uint8Array(await response.arrayBuffer())
-    if (bytes.byteLength > maximumSize) throw new Error('PDF 超过 80 MB，请先下载到本地后再手动导入')
-    const signature = new TextDecoder('ascii').decode(bytes.slice(0, 5))
-    if (signature !== '%PDF-') throw new Error('下载结果不是有效 PDF，可能需要登录或论文未开放获取')
+    const arxivId = paper.arxivId ?? arxivIdFrom(paper.pdfUrl, paper.landingUrl)
+    const downloadUrls = [...new Set([
+      paper.pdfUrl,
+      arxivId ? `https://arxiv.org/pdf/${arxivId}` : null,
+      arxivId ? `https://export.arxiv.org/pdf/${arxivId}` : null
+    ].filter((value): value is string => Boolean(value)))]
+    let bytes: Uint8Array | null = null
+    let lastError = '开放 PDF 下载失败'
 
+    for (const url of downloadUrls) {
+      try {
+        const response = await this.fetcher(url, {
+          headers: {
+            accept: 'application/pdf',
+            'user-agent': 'Zhiji/0.1 academic-reader (local personal research)'
+          },
+          redirect: 'follow',
+          signal: AbortSignal.timeout(45_000)
+        })
+        if (!response.ok) throw new Error(`HTTP ${response.status}`)
+        const declaredSize = Number(response.headers.get('content-length') ?? 0)
+        if (declaredSize > maximumSize) throw new Error('PDF 超过 80 MB，请先下载到本地后再手动导入')
+        if (!response.body) throw new Error('未收到 PDF 内容')
+        const reader = response.body.getReader()
+        const chunks: Buffer[] = []
+        let size = 0
+        for (;;) {
+          const chunk = await reader.read()
+          if (chunk.done) break
+          size += chunk.value.length
+          if (size > maximumSize) {
+            await reader.cancel()
+            throw new Error('PDF 超过 80 MB，请先下载到本地后再手动导入')
+          }
+          chunks.push(Buffer.from(chunk.value.buffer, chunk.value.byteOffset, chunk.value.byteLength))
+        }
+        const candidate = Buffer.concat(chunks, size)
+        const signature = new TextDecoder('ascii').decode(candidate.slice(0, 5))
+        if (signature !== '%PDF-') throw new Error('返回内容不是有效 PDF')
+        bytes = candidate
+        break
+      } catch (error) {
+        lastError = errorMessage(error)
+      }
+    }
+    if (!bytes) throw new Error(`开放 PDF 下载失败：${lastError}`)
+
+    return this.savePaper(paper, bytes)
+  }
+
+  private async savePaper(paper: PaperSearchResult, bytes: Uint8Array): Promise<ImportResult> {
     const result = await this.sources.importPaperPdf(paper, bytes)
     if (result.source.status === 'ready') {
       this.ai.startSourceKnowledgeDrafts(result.source.id)
@@ -162,7 +263,7 @@ export class PaperService {
   }
 
   async getReading(sourceId: string): Promise<PaperReadingData | null> {
-    if (!this.database.getPaperReading(sourceId)) return null
+    if (!this.database.hasPaper(sourceId)) return null
     await this.ensureLayout(sourceId)
     const reading = this.readingWithPdfState(sourceId)
     if (reading && ['idle', 'translating'].includes(reading.translationStatus)) {
@@ -172,7 +273,7 @@ export class PaperService {
   }
 
   async retryTranslation(sourceId: string): Promise<PaperReadingData | null> {
-    if (!this.database.getPaperReading(sourceId)) return null
+    if (!this.database.hasPaper(sourceId)) return null
     await this.ensureLayout(sourceId)
     this.database.resetFailedPaperBlocks(sourceId)
     this.scheduleTranslation(sourceId)
@@ -215,17 +316,18 @@ export class PaperService {
     }
     const paper = this.readingWithPdfState(sourceId)
     if (!paper || paper.translationStatus === 'ready') return
-    if (!this.ai.hasApiKey()) {
-      this.database.setPaperTranslationStatus(sourceId, 'waiting-ai', '学术翻译需要 AI，请先在设置中配置 API Key')
+    if (!this.ai.isConfigured()) {
+      this.database.setPaperTranslationStatus(sourceId, 'waiting-ai', '学术翻译需要 AI，请先在设置中连接 Codex 或配置 API')
       return
     }
     this.database.setPaperTranslationStatus(sourceId, 'translating')
-    const pending = this.database.getPaperBlocksNeedingTranslation(sourceId)
+    const pending = paper.blocks.filter((block) => block.status !== 'ready')
+    let firstFailure: { index: number; message: string } | null = null
     for (const block of pending) {
       try {
         this.database.setPaperBlockTranslation({ sourceId, index: block.index, status: 'translating', error: null })
         const translations = await this.ai.translateAcademicParagraphs(
-          [{ index: block.index, text: block.english }]
+          [{ index: block.index, text: block.english, kind: block.kind }]
         )
         const translation = translations[0]
         if (!translation || translation.index !== block.index) throw new Error('AI 没有返回当前论文段落')
@@ -249,11 +351,22 @@ export class PaperService {
           status: 'failed',
           error: message
         })
-        this.database.setPaperTranslationStatus(sourceId, 'failed', `第 ${block.index + 1} 段翻译失败：${message}`)
-        return
+        if (isTranslationProviderUnavailable(error)) {
+          this.database.setPaperTranslationStatus(sourceId, 'failed', `翻译已暂停：${message}。请检查 AI 连接或稍后继续，已完成的译文会保留。`)
+          return
+        }
+        firstFailure ??= { index: block.index, message }
       }
     }
-    this.database.setPaperTranslationStatus(sourceId, 'ready')
+    if (firstFailure) {
+      this.database.setPaperTranslationStatus(
+        sourceId,
+        'failed',
+        `第 ${firstFailure.index + 1} 段翻译失败：${firstFailure.message}；其余段落已继续处理`
+      )
+    } else {
+      this.database.setPaperTranslationStatus(sourceId, 'ready')
+    }
   }
 
   translatedPdfPath(sourceId: string): string | null {
@@ -277,6 +390,7 @@ export class PaperService {
   }
 
   private async searchOpenAlex(query: string): Promise<PaperSearchResult[]> {
+    if (this.openAlexRetryAt > Date.now()) throw new Error('OpenAlex 仍在限流冷却期')
     const baseUrl = process.env.ZHIJI_OPENALEX_BASE_URL || 'https://api.openalex.org'
     const url = new URL('/works', baseUrl)
     url.searchParams.set('search', query)
@@ -289,7 +403,15 @@ export class PaperService {
       headers: { accept: 'application/json', 'user-agent': 'Zhiji/0.1 academic-reader' },
       signal: AbortSignal.timeout(20_000)
     })
-    if (!response.ok) throw new Error(`OpenAlex 返回 HTTP ${response.status}`)
+    if (!response.ok) {
+      if (response.status === 429) {
+        const retryAfter = Number(response.headers.get('retry-after') ?? 0)
+        this.openAlexRetryAt = Date.now() + (Number.isFinite(retryAfter) && retryAfter > 0
+          ? retryAfter * 1_000
+          : 15 * 60_000)
+      }
+      throw new Error(`OpenAlex 返回 HTTP ${response.status}`)
+    }
     const payload = record(await response.json())
     const results = Array.isArray(payload?.results) ? payload.results : []
     return results.flatMap((raw): PaperSearchResult[] => {
@@ -329,9 +451,21 @@ export class PaperService {
   }
 
   private async searchArxiv(query: string): Promise<PaperSearchResult[]> {
+    try {
+      const results = await this.searchArxivAtom(query)
+      if (results.length || !/\s/u.test(query)) return results
+      // A multi-keyword query need not be an exact title. Keep broad search as a fallback.
+      return this.searchArxivWeb(query)
+    } catch {
+      return this.searchArxivWeb(query)
+    }
+  }
+
+  private async searchArxivAtom(query: string): Promise<PaperSearchResult[]> {
     const baseUrl = process.env.ZHIJI_ARXIV_BASE_URL || 'https://export.arxiv.org'
     const url = new URL('/api/query', baseUrl)
-    url.searchParams.set('search_query', `all:${query}`)
+    const phrase = query.replace(/["“”]/gu, '').replace(/\s+/gu, ' ').trim()
+    url.searchParams.set('search_query', phrase.includes(' ') ? `ti:"${phrase}"` : `all:${phrase}`)
     url.searchParams.set('start', '0')
     url.searchParams.set('max_results', '10')
     const response = await this.fetcher(url, {
@@ -364,6 +498,57 @@ export class PaperService {
         abstract: entry.querySelector('summary')?.textContent?.replace(/\s+/g, ' ').trim() || null,
         landingUrl,
         pdfUrl: httpsUrl(pdfLink?.getAttribute('href')) || `https://arxiv.org/pdf/${arxivId}`,
+        doi: null,
+        arxivId,
+        citationCount: 0,
+        openAccess: true
+      }]
+    })
+  }
+
+  private async searchArxivWeb(query: string): Promise<PaperSearchResult[]> {
+    const baseUrl = process.env.ZHIJI_ARXIV_WEB_BASE_URL ||
+      process.env.ZHIJI_ARXIV_BASE_URL || 'https://arxiv.org'
+    const url = new URL('/search/', baseUrl)
+    url.searchParams.set('query', query)
+    url.searchParams.set('searchtype', 'all')
+    url.searchParams.set('abstracts', 'show')
+    url.searchParams.set('order', '-announced_date_first')
+    url.searchParams.set('size', '25')
+    const response = await this.fetcher(url, {
+      headers: { accept: 'text/html', 'user-agent': 'Zhiji/0.1 academic-reader' },
+      signal: AbortSignal.timeout(20_000)
+    })
+    if (!response.ok) throw new Error(`arXiv 网页搜索返回 HTTP ${response.status}`)
+    const document = new JSDOM(await response.text()).window.document
+    return [...document.querySelectorAll('li.arxiv-result')].flatMap((entry): PaperSearchResult[] => {
+      const title = entry.querySelector('.title.is-5')?.textContent?.replace(/\s+/g, ' ').trim() ?? ''
+      const landingLink = entry.querySelector<HTMLAnchorElement>('.list-title a[href*="/abs/"]')
+      const landingUrl = httpsUrl(landingLink?.href)
+      const arxivId = arxivIdFrom(landingUrl)
+      if (!title || !landingUrl || !arxivId) return []
+      const authors = [...entry.querySelectorAll<HTMLAnchorElement>('.authors a')]
+        .map((author) => author.textContent?.trim() ?? '')
+        .filter(Boolean)
+      const pdfLink = entry.querySelector<HTMLAnchorElement>('.list-title a[href*="/pdf/"]')
+      const submitted = [...entry.querySelectorAll('p.is-size-7')]
+        .map((paragraph) => paragraph.textContent ?? '')
+        .find((value) => /Submitted/i.test(value)) ?? ''
+      const year = Number(submitted.match(/\b((?:19|20)\d{2})\b/)?.[1] ?? 0)
+      const abstract = entry.querySelector('.abstract-full')?.textContent
+        ?.replace(/[\u25b3\u25bd]\s*(?:More|Less)\s*$/i, '')
+        .replace(/\s+/g, ' ')
+        .trim() || null
+      return [{
+        provider: 'arxiv',
+        providerId: `arxiv:${arxivId}`,
+        title,
+        authors,
+        year: year > 1900 ? year : null,
+        venue: 'arXiv',
+        abstract,
+        landingUrl,
+        pdfUrl: httpsUrl(pdfLink?.href) || `https://arxiv.org/pdf/${arxivId}`,
         doi: null,
         arxivId,
         citationCount: 0,

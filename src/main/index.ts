@@ -7,10 +7,10 @@ import {
   session,
   shell
 } from 'electron'
-import { join, extname } from 'node:path'
+import { join, extname, isAbsolute } from 'node:path'
 import { closeSync, createReadStream, existsSync, openSync, readSync, rmSync, statSync } from 'node:fs'
 import { Readable } from 'node:stream'
-import type { ChatRequest, ImportResult, KnowledgeCardDraft, PaperSearchResult } from '../shared/types'
+import type { ChatRequest, ImportResult, KnowledgeCardDraft, KnowledgeCardRefinement, PaperSearchResult } from '../shared/types'
 import type { IpcMainInvokeEvent } from 'electron'
 import { ZhijiDatabase } from './database'
 import { SourceService } from './source-service'
@@ -20,6 +20,8 @@ import { BrowserController } from './browser-controller'
 import { BackupService } from './backup-service'
 import { WeixinInboxService } from './weixin-service'
 import { PaperService } from './paper-service'
+import { SpeechService } from './speech'
+import { seedCourseDemo } from './course-demo'
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -29,8 +31,27 @@ protocol.registerSchemesAsPrivileged([
 ])
 
 const isDevelopmentEdition = ['zhiji-development', '知迹开发版'].includes(app.getName())
-if (isDevelopmentEdition) {
+const isCourseEdition = ['zhiji-course-demo', '知迹课程版'].includes(app.getName()) || process.argv.includes('--course-demo')
+const testDirectory = app.commandLine.getSwitchValue('user-data-dir')
+const backgroundTest = process.env.NODE_ENV === 'test' && process.env.ZHIJI_SHOW_TEST_WINDOW !== '1'
+if (backgroundTest && process.platform === 'darwin') app.setActivationPolicy('prohibited')
+if (process.env.NODE_ENV === 'test') {
+  if (!isAbsolute(testDirectory) || !existsSync(testDirectory)) {
+    throw new Error('测试必须指定独立的 --user-data-dir')
+  }
+  app.setPath('userData', testDirectory)
+  app.setPath('sessionData', testDirectory)
+} else if (isCourseEdition) {
+  const courseDir = join(app.getPath('appData'), 'zhiji-course-demo')
+  app.setPath('userData', courseDir)
+  app.setPath('sessionData', courseDir)
+} else if (isDevelopmentEdition || !app.isPackaged) {
   app.setPath('userData', join(app.getPath('appData'), 'zhiji-development'))
+} else {
+  // Keep the production data directory stable when packaging metadata uses a
+  // localized product name. Electron otherwise derives userData from
+  // `productName` and silently opens a new empty database under “知迹”.
+  app.setPath('userData', join(app.getPath('appData'), 'zhiji'))
 }
 
 const hasSingleInstanceLock = app.requestSingleInstanceLock()
@@ -44,6 +65,26 @@ let browser: BrowserController | null = null
 let backup: BackupService | null = null
 let weixin: WeixinInboxService | null = null
 let papers: PaperService | null = null
+let speech: SpeechService | null = null
+
+const UI_SCALE_MIN = 0.9
+const UI_SCALE_MAX = 1.4
+const UI_SCALE_STEP = 0.1
+
+const normalizeUiScale = (value: number): number =>
+  Math.round(Math.max(UI_SCALE_MIN, Math.min(Number(value) || 1, UI_SCALE_MAX)) * 10) / 10
+
+const applyUiScale = (value: number, persist = true): number => {
+  const normalized = persist && database
+    ? database.saveUiScale(value)
+    : normalizeUiScale(value)
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.setZoomFactor(normalized)
+    mainWindow.webContents.send('ui:scale-changed', normalized)
+  }
+  browser?.setZoomFactor(normalized)
+  return normalized
+}
 
 const mimeForPath = (path: string): string => {
   const extension = extname(path).toLocaleLowerCase()
@@ -89,31 +130,38 @@ const isExternalHttpUrl = (value: string): boolean => {
 }
 
 const requireServices = () => {
-  if (!database || !sources || !ai || !browser || !backup || !weixin || !papers || !mainWindow) {
+  if (!database || !sources || !ai || !browser || !backup || !weixin || !papers || !speech || !mainWindow) {
     throw new Error('应用服务尚未初始化')
   }
-  return { database, sources, ai, browser, backup, weixin, papers, mainWindow }
+  return { database, sources, ai, browser, backup, weixin, papers, speech, mainWindow }
 }
 
 const createWindow = (): void => {
   if (mainWindow && !mainWindow.isDestroyed()) {
+    if (backgroundTest) return
     mainWindow.show()
     mainWindow.focus()
     return
   }
-  void app.dock?.show()
+  if (!backgroundTest) void app.dock?.show()
+  session.defaultSession.setPermissionCheckHandler((_webContents, permission) => permission === 'media')
+  session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
+    callback(permission === 'media')
+  })
   mainWindow = new BrowserWindow({
     width: 1480,
     height: 940,
     minWidth: 1120,
     minHeight: 720,
-    show: true,
+    show: !backgroundTest,
+    focusable: !backgroundTest,
     title: isDevelopmentEdition ? '知迹开发版' : '知迹',
     titleBarStyle: 'hiddenInset',
     trafficLightPosition: { x: 18, y: 18 },
     backgroundColor: '#f5f2ea',
     webPreferences: {
       preload: join(__dirname, '../preload/index.cjs'),
+      backgroundThrottling: !backgroundTest,
       nodeIntegration: false,
       contextIsolation: true,
       sandbox: true,
@@ -122,7 +170,20 @@ const createWindow = (): void => {
     }
   })
 
-  browser = new BrowserController(mainWindow)
+  browser = new BrowserController(mainWindow, (scale) => applyUiScale(scale))
+  applyUiScale(database?.getSettings().uiScale ?? 1, false)
+  mainWindow.webContents.on('before-input-event', (event, input) => {
+    if (input.type !== 'keyDown' || (!input.meta && !input.control)) return
+    const key = input.key.toLocaleLowerCase()
+    const current = database?.getSettings().uiScale ?? 1
+    let next: number | null = null
+    if (key === '+' || key === '=' || input.code === 'NumpadAdd') next = current + UI_SCALE_STEP
+    else if (key === '-' || key === '_' || input.code === 'NumpadSubtract') next = current - UI_SCALE_STEP
+    else if (key === '0' || input.code === 'Numpad0') next = 1
+    if (next === null) return
+    event.preventDefault()
+    applyUiScale(next)
+  })
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (isExternalHttpUrl(url)) void shell.openExternal(url)
     return { action: 'deny' }
@@ -158,7 +219,8 @@ const registerProtocol = (): void => {
     const headers: Record<string, string> = {
       'content-type': mimeForPath(assetPath),
       'cache-control': 'private, max-age=3600',
-      'accept-ranges': 'bytes'
+      'accept-ranges': 'bytes',
+      'access-control-allow-origin': '*'
     }
     if (range) {
       const start = range[1] ? Number(range[1]) : 0
@@ -227,6 +289,14 @@ const registerIpc = (): void => {
     for (const path of result.filePaths) imports.push(await services.sources.importFile(path))
     return imports
   })
+  handle('papers:local', async () => {
+    const services = requireServices()
+    const result = await dialog.showOpenDialog(services.mainWindow, {
+      title: '导入论文 PDF', properties: ['openFile'], filters: [{ name: 'PDF 论文', extensions: ['pdf'] }]
+    })
+    if (result.canceled || !result.filePaths[0]) return null
+    return services.papers.importLocalPaper(result.filePaths[0])
+  })
   handle('papers:search', (_event, query: string) => requireServices().papers.search(query))
   handle('papers:import', (_event, paper: PaperSearchResult) => requireServices().papers.importPaper(paper))
   handle('papers:get-reading', (_event, sourceId: string) => requireServices().papers.getReading(sourceId))
@@ -235,7 +305,7 @@ const registerIpc = (): void => {
   )
   handle('sources:archive-current', async (_event, sourceId: string) => {
     const services = requireServices()
-    await services.browser.waitUntilReady()
+    await services.browser.waitUntilReady(sourceId)
     const contents = services.browser.webContents()
     if (!contents) throw new Error('原始网页尚未打开')
     const archived = await services.sources.archiveWebSource(sourceId, contents)
@@ -249,8 +319,26 @@ const registerIpc = (): void => {
     if (existsSync(directory)) rmSync(directory, { recursive: true, force: true })
   })
 
-  handle('cards:list', () => requireServices().database.listCards())
+  handle('cards:edit-relation', (_event, input) => requireServices().database.editRelation(input))
+  handle('cards:list', () => requireServices().database.listCards(-1))
   handle('cards:get', (_event, id: string) => requireServices().database.getCard(id))
+  handle('cards:research', (_event, id: string) => requireServices().database.cardResearch(id))
+  handle('cards:path', (_event, from: string, to: string) => requireServices().database.connectionPath(from, to))
+  handle('sources:reading', (_event, id: string) => requireServices().database.recordReading(id))
+  handle(
+    'cards:update-knowledge-path',
+    (_event, input: { cardId: string; knowledgePath: string[] }) =>
+      requireServices().database.updateCardKnowledgePath(input)
+  )
+  handle(
+    'cards:refine',
+    (_event, input: { cardId: string }) => requireServices().ai.refineKnowledgeCard(input)
+  )
+  handle(
+    'cards:apply-refinement',
+    (_event, input: KnowledgeCardRefinement) =>
+      requireServices().database.applyKnowledgeCardRefinement(input)
+  )
   handle(
     'cards:create-draft',
     (_event, input: { sourceId: string; selectedText: string; question?: string }) =>
@@ -274,6 +362,7 @@ const registerIpc = (): void => {
     (_event, input: { sourceId: string; limit?: number; interaction?: { question: string; answer: string; selectedText?: string | null } }) =>
       requireServices().ai.refreshSourceKnowledgeDrafts(input)
   )
+  handle('cards:confirm', (_event, input) => requireServices().database.confirmCards(input))
   handle(
     'cards:save-draft',
     (
@@ -293,11 +382,13 @@ const registerIpc = (): void => {
   handle('reviews:submit', (_event, input) => requireServices().database.submitReview(input))
 
   handle('settings:get', () => requireServices().ai.getSettings())
+  handle('ui:set-scale', (_event, value: number) => applyUiScale(value))
   handle('settings:save', (_event, input) => {
     const services = requireServices()
-    const result = services.ai.saveSettings(input)
-    void services.papers.resumeTranslations()
-    return result
+    // Saving provider settings must stay instant. The currently opened paper will
+    // resume lazily through papers:get-reading/retry instead of waking the entire
+    // local library and rebuilding every stale PDF layout in the main process.
+    return services.ai.saveSettings(input)
   })
   handle('settings:test-ai', () => requireServices().ai.testConnection())
   handle('weixin:status', () => requireServices().weixin.status())
@@ -314,6 +405,9 @@ const registerIpc = (): void => {
   })
   handle('ai:cancel', (_event, conversationId: string) =>
     requireServices().ai.cancelChat(conversationId)
+  )
+  handle('speech:transcribe', (_event, audio: Uint8Array) =>
+    requireServices().speech.transcribe(audio)
   )
 
   handle('browser:show', async (_event, sourceId: string, paperLanguage: 'english' | 'chinese' = 'english') => {
@@ -375,9 +469,12 @@ const registerIpc = (): void => {
 
 app.whenReady().then(async () => {
   const databasePath = join(app.getPath('userData'), 'zhiji.sqlite')
+  const firstCourseLaunch = isCourseEdition && !existsSync(databasePath)
   database = new ZhijiDatabase(databasePath)
   const ocr = new OcrService()
+  speech = new SpeechService()
   sources = new SourceService(database, ocr)
+  if (firstCourseLaunch) seedCourseDemo(database, sources)
   ai = new AiService(database, new ApiKeyStore(), ocr)
   papers = new PaperService(database, sources, ai)
   backup = new BackupService(database, sources.sourceRoot)
@@ -390,15 +487,16 @@ app.whenReady().then(async () => {
   if (process.argv.includes('--background') || (openedAtLogin && !process.argv.includes('--force-ui'))) void app.dock?.hide()
   else createWindow()
   const resumeBackgroundServices = (): void => {
-    void papers?.resumeTranslations()
+    // PDF layout upgrades and translations are intentionally lazy. Running them
+    // for the whole library at launch blocks Electron's main process and makes the
+    // app appear frozen. PaperService.getReading upgrades only the opened paper.
     weixin?.start()
   }
   if (!process.argv.includes('--skip-background')) {
-    if (mainWindow) {
-      mainWindow.webContents.once('did-finish-load', () => setTimeout(resumeBackgroundServices, 3_000))
-    } else {
-      resumeBackgroundServices()
-    }
+    // The renderer can finish loading before this listener is registered on fast local launches.
+    // Starting from a timer owned by the main process makes inbox recovery reliable
+    // regardless of renderer timing without doing heavy PDF work at launch.
+    setTimeout(resumeBackgroundServices, mainWindow ? 3_000 : 0)
   }
 
   app.on('activate', () => {
@@ -417,6 +515,7 @@ app.on('before-quit', () => {
   weixin?.stop()
   weixin = null
   papers = null
+  speech = null
   database?.close()
   database = null
 })

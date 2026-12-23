@@ -11,6 +11,23 @@ const BOUNDARY_HEADING = '别用错'
 
 const clean = (value: string): string => value.replace(/\r\n?/g, '\n').trim()
 
+const bareMathAfterColon = (value: string): string => value.replace(
+  /([：:]\s*)([^。；;\n]{3,140})(?=[。；;])/gu,
+  (match, prefix: string, candidate: string) => {
+    const expression = candidate.trim()
+    if (!/[=≈≃≤≥≠<>]/u.test(expression)) return match
+    if (/[$`]|\p{Script=Han}/u.test(expression)) return match
+    if (!/^[\p{L}\p{N}_{}^+\-*/=<>≤≥≈≃≠|.,()[\]\\\s]+$/u.test(expression)) return match
+    return `${prefix}$${expression}$`
+  }
+)
+
+export const normalizeKnowledgeMath = (value: string): string => bareMathAfterColon(value
+  .replace(/\\{1,2}\[([\s\S]*?)\\{1,2}\]/gu, (_match, latex: string) => `\n\n$$\n${latex.trim()}\n$$\n\n`)
+  .replace(/\\{1,2}\(([\s\S]*?)\\{1,2}\)/gu, (_match, latex: string) => `$${latex.trim()}$`))
+  .replace(/\n{3,}/gu, '\n\n')
+  .trim()
+
 const uniqueLines = (values: string[]): string[] => {
   const seen = new Set<string>()
   return values.flatMap((value) => {
@@ -91,14 +108,14 @@ export const mergeKnowledgeBodies = (existingBody: string, incomingBody: string)
 
 export const toKnowledgeMarkdown = (body: string): string => {
   const sections = parseKnowledgeBody(body)
-  if (!sections.structured) return body.trim()
-  return [
+  if (!sections.structured) return normalizeKnowledgeMath(body.trim())
+  return normalizeKnowledgeMath([
     sections.gist,
     sections.mechanism.length > 1
       ? sections.mechanism.map((item, index) => `${index + 1}. ${item}`).join('\n')
       : sections.mechanism[0] ?? '',
     sections.boundary
-  ].filter(Boolean).join('\n\n').trim()
+  ].filter(Boolean).join('\n\n').trim())
 }
 
 export const mergeKnowledgeMarkdown = (existingBody: string, incomingBody: string): string => {
@@ -106,5 +123,6 @@ export const mergeKnowledgeMarkdown = (existingBody: string, incomingBody: strin
   const incoming = toKnowledgeMarkdown(incomingBody)
   if (!existing) return incoming
   if (!incoming || existing.includes(incoming)) return existing
+  if (incoming.includes(existing)) return incoming
   return `${existing}\n\n${incoming}`
 }

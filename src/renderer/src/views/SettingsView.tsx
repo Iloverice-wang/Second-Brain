@@ -1,13 +1,18 @@
 import { useEffect, useState } from 'react'
 import {
+  ALargeSmall,
   ArchiveRestore,
   Brain,
   CheckCircle2,
   Database,
   Download,
   ExternalLink,
+  Gauge,
   KeyRound,
   LoaderCircle,
+  Minus,
+  Plus,
+  RotateCcw,
   Save,
   ShieldCheck,
   Upload
@@ -15,12 +20,18 @@ import {
 import { MessageCircleMore, QrCode, Unplug } from 'lucide-react'
 import type { AiSettings, WeixinPairing, WeixinStatus } from '../../../shared/types'
 import { errorMessage } from '../utils'
+import { isLocalModelUrl } from '../../../shared/local-model'
 
 interface Props {
   notify: (message: string, tone?: 'neutral' | 'success' | 'error') => void
 }
 
 const defaultSettings: AiSettings = {
+  uiScale: 1,
+  provider: 'codex',
+  codexModel: 'auto',
+  codexReasoningEffort: 'medium',
+  codexSpeed: 'standard',
   baseUrl: 'https://api.deepseek.com',
   model: 'deepseek-v4-flash',
   hasApiKey: false,
@@ -48,6 +59,10 @@ export function SettingsView({ notify }: Props) {
       .catch((error) => notify(errorMessage(error), 'error'))
     void window.zhiji.getWeixinStatus().then(setWeixin).catch((error) => notify(errorMessage(error), 'error'))
   }, [notify])
+
+  useEffect(() => window.zhiji.onUiScaleChanged((uiScale) => {
+    setSettings((current) => ({ ...current, uiScale }))
+  }), [])
 
   useEffect(() => {
     if (!pairing || !['waiting', 'scanned'].includes(pairing.state)) return
@@ -80,11 +95,24 @@ export function SettingsView({ notify }: Props) {
     notify('微信投递箱已断开')
   }
 
+  const changeUiScale = async (value: number): Promise<void> => {
+    try {
+      const uiScale = await window.zhiji.setUiScale(value)
+      setSettings((current) => ({ ...current, uiScale }))
+    } catch (error) {
+      notify(errorMessage(error), 'error')
+    }
+  }
+
   const save = async (): Promise<void> => {
     setBusy('save')
     try {
-      const replacingApiKey = Boolean(apiKey.trim())
+      const replacingApiKey = settings.provider === 'api' && !isLocalModelUrl(settings.baseUrl) && Boolean(apiKey.trim())
       const next = await window.zhiji.saveSettings({
+        provider: settings.provider,
+        codexModel: settings.codexModel,
+        codexReasoningEffort: settings.codexReasoningEffort,
+        codexSpeed: settings.codexSpeed,
         baseUrl: settings.baseUrl,
         model: settings.model,
         apiKey: replacingApiKey ? apiKey : undefined,
@@ -94,7 +122,15 @@ export function SettingsView({ notify }: Props) {
       setSettings(next)
       setApiKey('')
       setEditingApiKey(false)
-      notify(replacingApiKey ? '设置已保存，新的 API Key 已进入 macOS 钥匙串' : '设置已保存，继续使用现有 API Key', 'success')
+      notify(
+        settings.provider === 'codex'
+          ? 'Codex 设置已保存，知迹中的 AI 任务将使用这组配置'
+          : isLocalModelUrl(settings.baseUrl) ? '本机模型设置已保存'
+          : replacingApiKey
+            ? '设置已保存，新的 API Key 已进入 macOS 钥匙串'
+            : '设置已保存，继续使用现有 API Key',
+        'success'
+      )
     } catch (error) {
       notify(errorMessage(error), 'error')
     } finally {
@@ -106,15 +142,19 @@ export function SettingsView({ notify }: Props) {
     setBusy('test')
     setTestMessage(null)
     try {
-      if (apiKey) {
-        const next = await window.zhiji.saveSettings({
-          baseUrl: settings.baseUrl,
-          model: settings.model,
-          apiKey,
-          reviewDailyTarget: settings.reviewDailyTarget,
-          relatedKnowledgeLimit: settings.relatedKnowledgeLimit
-        })
-        setSettings(next)
+      const next = await window.zhiji.saveSettings({
+        provider: settings.provider,
+        codexModel: settings.codexModel,
+        codexReasoningEffort: settings.codexReasoningEffort,
+        codexSpeed: settings.codexSpeed,
+        baseUrl: settings.baseUrl,
+        model: settings.model,
+        apiKey: settings.provider === 'api' && apiKey ? apiKey : undefined,
+        reviewDailyTarget: settings.reviewDailyTarget,
+        relatedKnowledgeLimit: settings.relatedKnowledgeLimit
+      })
+      setSettings(next)
+      if (apiKey && settings.provider === 'api') {
         setApiKey('')
         setEditingApiKey(false)
       }
@@ -157,6 +197,22 @@ export function SettingsView({ notify }: Props) {
 
       <section className="settings-section">
         <div className="settings-section-intro">
+          <span><ALargeSmall size={19} /></span>
+          <div><h2>界面大小</h2><p>同步放大论文、AI 对话、知识库和全部操作文字。</p></div>
+        </div>
+        <div className="ui-scale-setting">
+          <div className="ui-scale-stepper" role="group" aria-label="界面缩放比例">
+            <button type="button" onClick={() => void changeUiScale(settings.uiScale - 0.1)} disabled={settings.uiScale <= 0.9} aria-label="缩小界面"><Minus size={16} /></button>
+            <output aria-live="polite">{Math.round(settings.uiScale * 100)}%</output>
+            <button type="button" onClick={() => void changeUiScale(settings.uiScale + 0.1)} disabled={settings.uiScale >= 1.4} aria-label="放大界面"><Plus size={16} /></button>
+          </div>
+          <button type="button" className="ui-scale-reset" onClick={() => void changeUiScale(1)} disabled={settings.uiScale === 1}><RotateCcw size={14} />还原</button>
+          <small>快捷键：⌘+ 放大，⌘− 缩小，⌘0 还原</small>
+        </div>
+      </section>
+
+      <section className="settings-section">
+        <div className="settings-section-intro">
           <span><MessageCircleMore size={19} /></span>
           <div><h2>微信投递箱</h2><p>手机发来的链接先进入“待学习”，不经过 Hermes，也不调用 AI。</p></div>
         </div>
@@ -194,20 +250,70 @@ export function SettingsView({ notify }: Props) {
       <section className="settings-section">
         <div className="settings-section-intro">
           <span><KeyRound size={19} /></span>
-          <div><h2>陪读 AI</h2><p>支持 DeepSeek V4 和其他 OpenAI 兼容接口。</p></div>
+          <div><h2>陪读 AI</h2><p>Codex 使用本机 ChatGPT 登录；也可以切回 DeepSeek 等兼容 API。</p></div>
         </div>
         <div className="settings-form">
-          <label className="field"><span>接口地址</span><input value={settings.baseUrl} onChange={(event) => setSettings({ ...settings, baseUrl: event.target.value })} /></label>
-          <label className="field"><span>模型名称</span><input value={settings.model} onChange={(event) => setSettings({ ...settings, model: event.target.value })} placeholder="deepseek-v4-flash" /></label>
-          {!settingsLoaded ? (
-            <div className="api-key-saved"><span>正在读取 API Key 状态…</span></div>
-          ) : settings.hasApiKey && !editingApiKey ? (
-            <div className="api-key-saved">
-              <div><span>API Key <em>已保存</em></span><strong>••••••••••••••••</strong><small>保存在 macOS 钥匙串中，保存其他设置时不会重复写入。</small></div>
-              <button type="button" className="button ghost" onClick={() => setEditingApiKey(true)}>更换 API Key</button>
+          <div className="ai-provider-switch" role="tablist" aria-label="AI 接入方式">
+            <button type="button" role="tab" aria-selected={settings.provider === 'codex'} className={settings.provider === 'codex' ? 'is-active' : ''} onClick={() => { setSettings({ ...settings, provider: 'codex' }); setTestMessage(null) }}>
+              Codex
+              <small>ChatGPT 登录</small>
+            </button>
+            <button type="button" role="tab" aria-selected={settings.provider === 'api'} className={settings.provider === 'api' ? 'is-active' : ''} onClick={() => { setSettings({ ...settings, provider: 'api' }); setTestMessage(null) }}>
+              API
+              <small>DeepSeek / 兼容接口</small>
+            </button>
+          </div>
+
+          {settings.provider === 'codex' ? (
+            <div className="codex-settings">
+              <div className="codex-account-row">
+                <div><strong>使用本机 Codex</strong><small>沿用 ChatGPT 登录，需要联网。账号不支持所选模型时跟随本机默认模型。</small></div>
+                <span>联网推理</span>
+              </div>
+              <label className="field">
+                <span>模型</span>
+                <select value={settings.codexModel} onChange={(event) => setSettings({ ...settings, codexModel: event.target.value })}>
+                  <option value="auto">跟随本机默认模型</option>
+                  <option value="gpt-5.5">GPT-5.5</option>
+                  <option value="gpt-5.6-sol">GPT-5.6 Sol</option>
+                  <option value="gpt-5.6-terra">GPT-5.6 Terra</option>
+                  <option value="gpt-5.4">GPT-5.4</option>
+                </select>
+              </label>
+              <label className="field">
+                <span>推理强度</span>
+                <select value={settings.codexReasoningEffort} onChange={(event) => setSettings({ ...settings, codexReasoningEffort: event.target.value as AiSettings['codexReasoningEffort'] })}>
+                  <option value="low">低</option>
+                  <option value="medium">中等</option>
+                  <option value="high">高</option>
+                  <option value="xhigh">超高</option>
+                </select>
+              </label>
+              <div className="codex-speed-setting">
+                <div><span><Gauge size={15} />速度</span><small>Fast 响应更快，也会消耗更多 Codex credits。</small></div>
+                <div className="speed-switch" role="radiogroup" aria-label="Codex 速度">
+                  <button type="button" role="radio" aria-checked={settings.codexSpeed === 'standard'} className={settings.codexSpeed === 'standard' ? 'is-active' : ''} onClick={() => setSettings({ ...settings, codexSpeed: 'standard' })}>标准</button>
+                  <button type="button" role="radio" aria-checked={settings.codexSpeed === 'fast'} className={settings.codexSpeed === 'fast' ? 'is-active' : ''} onClick={() => setSettings({ ...settings, codexSpeed: 'fast' })}>Fast</button>
+                </div>
+              </div>
             </div>
           ) : (
-            <label className="field"><span>API Key {settings.hasApiKey ? <em>输入新 Key</em> : null}</span><input type="password" name="zhiji-api-key-replacement" autoComplete="new-password" data-1p-ignore="true" data-lpignore="true" spellCheck={false} value={apiKey} onChange={(event) => setApiKey(event.target.value)} placeholder="输入 API Key" />{settings.hasApiKey ? <button type="button" className="api-key-cancel" onClick={() => { setApiKey(''); setEditingApiKey(false) }}>取消更换，沿用现有 Key</button> : null}</label>
+            <div className="api-settings">
+              <label className="field"><span>接口地址</span><input value={settings.baseUrl} onChange={(event) => setSettings({ ...settings, baseUrl: event.target.value })} /></label>
+              <label className="field"><span>模型名称</span><input value={settings.model} onChange={(event) => setSettings({ ...settings, model: event.target.value })} placeholder="deepseek-v4-flash" /></label>
+              {isLocalModelUrl(settings.baseUrl) ? (
+                <p>本机兼容服务。请先启动模型，填写服务提供的模型名。不会使用云端 API Key。</p>
+              ) : !settingsLoaded ? (
+                <div className="api-key-saved"><span>正在读取 API Key 状态…</span></div>
+              ) : settings.hasApiKey && !editingApiKey ? (
+                <div className="api-key-saved">
+                  <div><span>API Key <em>已保存</em></span><strong>••••••••••••••••</strong><small>保存在 macOS 钥匙串中，切换到 Codex 也不会删除。</small></div>
+                  <button type="button" className="button ghost" onClick={() => setEditingApiKey(true)}>更换 API Key</button>
+                </div>
+              ) : (
+                <label className="field"><span>API Key {settings.hasApiKey ? <em>输入新 Key</em> : null}</span><input type="password" name="zhiji-api-key-replacement" autoComplete="new-password" data-1p-ignore="true" data-lpignore="true" spellCheck={false} value={apiKey} onChange={(event) => setApiKey(event.target.value)} placeholder="输入 API Key" />{settings.hasApiKey ? <button type="button" className="api-key-cancel" onClick={() => { setApiKey(''); setEditingApiKey(false) }}>取消更换，沿用现有 Key</button> : null}</label>
+              )}
+            </div>
           )}
           <div className="settings-actions">
             <button className="button ghost" onClick={() => void test()} disabled={busy !== null}>{busy === 'test' ? <LoaderCircle className="spin" size={16} /> : <ShieldCheck size={16} />} 测试连接</button>

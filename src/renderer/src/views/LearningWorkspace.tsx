@@ -6,6 +6,7 @@ import {
   BookOpen,
   Check,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Circle,
@@ -18,6 +19,7 @@ import {
   LoaderCircle,
   MessageCircleQuestion,
   MessageSquareText,
+  Mic,
   PanelLeftClose,
   PanelLeftOpen,
   PanelRightClose,
@@ -27,13 +29,14 @@ import {
   Save,
   Send,
   Sparkles,
+  Square,
   StopCircle,
   Underline,
   Eraser,
   X
 } from 'lucide-react'
-import ReactMarkdown from 'react-markdown'
-import remarkGfm from 'remark-gfm'
+import { createPortal } from 'react-dom'
+import katex from 'katex'
 import type {
   BrowserState,
   CardDecision,
@@ -49,9 +52,12 @@ import type {
   SourceDetail,
   SourceKnowledgeDrafts
 } from '../../../shared/types'
-import { mergeKnowledgeMarkdown, toKnowledgeMarkdown } from '../../../shared/knowledge-body'
+import { toKnowledgeMarkdown } from '../../../shared/knowledge-body'
+import { renameKnowledgeDraft } from '../../../shared/knowledge-draft'
 import { errorMessage, formatDate, highlightKnowledgeTerms, platformLabel } from '../utils'
 import { KnowledgeBodyView } from '../components/KnowledgeBodyView'
+import { AssistantMarkdown } from '../components/AssistantMarkdown'
+import { appendSpeechTranscript, encodeMonoWav } from '../speech-input'
 
 interface Props {
   sourceId: string
@@ -82,11 +88,24 @@ interface CompletionCandidate {
 type ReadingViewMode = 'original' | 'reader' | 'chinese'
 
 const implicitSelectionQuestion = '请解释这段引用，帮助我理解。'
-const defaultAiPaneWidth = 378
-const minimumAiPaneWidth = 280
+const defaultAiPaneWidth = 408
+const minimumAiPaneWidth = 320
 const maximumAiPaneWidth = 720
 const minimumSourcePaneWidth = 520
 const aiPaneWidthStorageKey = 'zhiji:learning-ai-pane-width'
+const maximumSpeechRecordingMs = 120_000
+
+type SpeechInputState = 'idle' | 'requesting' | 'recording' | 'transcribing'
+
+interface ActiveSpeechRecording {
+  stream: MediaStream
+  context: AudioContext
+  source: MediaStreamAudioSourceNode
+  processor: ScriptProcessorNode
+  chunks: Float32Array[]
+  sampleRate: number
+  startedAt: number
+}
 
 const escapePaperText = (value: string): string => value
   .replaceAll('&', '&amp;')
@@ -94,11 +113,12 @@ const escapePaperText = (value: string): string => value
   .replaceAll('>', '&gt;')
   .replaceAll('"', '&quot;')
 
-const paperTranslationHtml = (value: string): string => {
-  const pattern = /(\[(?:\d+[a-z]?(?:\s*[,;–—-]\s*\d+[a-z]?)*|[^\]]*?\b(?:19|20)\d{2}[a-z]?)\]|\((?:[^()]|\([^()]*\)){0,90}\b(?:19|20)\d{2}[a-z]?(?:[^()]|\([^()]*\)){0,40}\)|https?:\/\/\S+|doi:\s*\S+)/giu
+const citationPattern = /(\[(?:\d+[a-z]?(?:\s*[,;–—-]\s*\d+[a-z]?)*|[^\]]*?\b(?:19|20)\d{2}[a-z]?)\]|\((?:[^()]|\([^()]*\)){0,90}\b(?:19|20)\d{2}[a-z]?(?:[^()]|\([^()]*\)){0,40}\)|https?:\/\/\S+|doi:\s*\S+)/giu
+
+const citationPaperHtml = (value: string): string => {
   let cursor = 0
   let html = ''
-  for (const match of value.matchAll(pattern)) {
+  for (const match of value.matchAll(citationPattern)) {
     const index = match.index ?? 0
     html += escapePaperText(value.slice(cursor, index))
     html += `<span class="paper-inline-citation">${escapePaperText(match[0])}</span>`
@@ -107,8 +127,75 @@ const paperTranslationHtml = (value: string): string => {
   return html + escapePaperText(value.slice(cursor))
 }
 
-interface PaperVisualSlice {
+export const paperTranslationHtml = (value: string): string => {
+  const mathPattern = /(\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)|\$\$[\s\S]*?\$\$|(?<!\$)\$(?!\$)[^\n$]+?(?<!\$)\$(?!\$))/gu
+  let cursor = 0
+  let html = ''
+  for (const match of value.matchAll(mathPattern)) {
+    const index = match.index ?? 0
+    html += citationPaperHtml(value.slice(cursor, index))
+    const token = match[0]
+    const display = token.startsWith('\\[') || token.startsWith('$$')
+    const latex = token.startsWith('\\')
+      ? token.slice(2, -2)
+      : token.slice(display ? 2 : 1, display ? -2 : -1)
+    html += katex.renderToString(latex.trim(), {
+      displayMode: display,
+      throwOnError: false,
+      strict: 'ignore',
+      output: 'htmlAndMathml'
+    })
+    cursor = index + token.length
+  }
+  return html + citationPaperHtml(value.slice(cursor))
+}
+
+export const paperEquationHtml = (value: string): string => {
+  const trimmed = value.trim()
+  const display = trimmed.match(/^(?:\\\[([\s\S]*?)\\\]|\$\$([\s\S]*?)\$\$)$/u)
+  const inline = trimmed.match(/^\\\(([\s\S]*?)\\\)$/u)
+  const latex = (display?.[1] ?? display?.[2] ?? inline?.[1] ?? trimmed).trim()
+  return katex.renderToString(latex, {
+    displayMode: true,
+    throwOnError: false,
+    strict: 'ignore',
+    output: 'htmlAndMathml'
+  })
+}
+
+export const paperBlockGapBefore = (
+  previous: PaperReadingBlock | null,
+  current: PaperReadingBlock,
+  pageWidth: number
+): number => {
+  if (!previous) return current.kind === 'equation' ? 18 : 0
+  const overlap = Math.max(0, Math.min(previous.x + previous.width, current.x + current.width) - Math.max(previous.x, current.x))
+  const sameLane = overlap / Math.max(1, Math.min(previous.width, current.width)) >= 0.42 ||
+    Math.abs((previous.x + previous.width / 2) - (current.x + current.width / 2)) <= pageWidth * 0.13
+  if (!sameLane || current.y <= previous.y) return current.kind === 'equation' ? 22 : 12
+  const physicalGap = current.y - (previous.y + previous.height)
+  const baseLine = Math.max(previous.lineHeight, current.lineHeight, 1)
+  if (physicalGap <= baseLine * 0.65) return current.kind === 'equation' ? 14 : 0
+  if (physicalGap <= baseLine * 1.35) return current.kind === 'equation' ? 20 : 10
+  return Math.min(44, Math.max(current.kind === 'equation' ? 24 : 18, Math.round(physicalGap * 1.25)))
+}
+
+export interface PaperVisualSlice {
   label: string
+  kind?: 'figure' | 'table' | 'algorithm'
+  sourceOrder?: number
+  captionHtml?: string
+  hideCaption?: boolean
+  disableAutoTrim?: boolean
+  embeddedText?: boolean
+  inkAnchor?: 'top' | 'bottom'
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+export interface PaperPixelBounds {
   x: number
   y: number
   width: number
@@ -120,8 +207,12 @@ interface StructuredPaperItem {
   order: number
   key: string
   heading?: string
-  block?: PaperReadingBlock & { chineseHtml: string }
+  headingLevel?: 2 | 3
+  block?: PaperReadingBlock & { chineseHtml: string; runInHeading?: string }
   visual?: PaperVisualSlice
+  gapBefore?: number
+  continuation?: boolean
+  equationContinuation?: boolean
 }
 
 interface StructuredPaperPage {
@@ -136,11 +227,160 @@ const normalizePaperSearchText = (value: string): string => value
   .replace(/\s+/g, ' ')
   .trim()
 
-const paperHeading = (value: string): boolean => {
-  const text = value.replace(/\s+/g, ' ').trim()
-  if (!text || text.length > 110) return false
-  return /^(?:abstract|introduction|background|related work|method(?:ology)?|approach|experiments?|results?|discussion|conclusion|limitations?|acknowledg(?:e)?ments?|references|appendix|supplementary material)$/i.test(text) ||
-    /^\d+(?:\.\d+)*\.?\s+[A-Z][^.!?]{0,90}$/u.test(text)
+export const shouldRenderPaperPageHeading = (
+  pageNumber: number,
+  heading: string,
+  documentTitle: string
+): boolean => {
+  if (pageNumber !== 1) return true
+  const normalizedHeading = normalizePaperSearchText(heading)
+  const normalizedTitle = normalizePaperSearchText(documentTitle)
+  return !normalizedTitle || normalizedHeading !== normalizedTitle
+}
+
+export const paperTitleHeadingIndexes = (
+  pageNumber: number,
+  headings: Array<{ text: string }>,
+  documentTitle: string
+): Set<number> => {
+  const matches = new Set<number>()
+  if (pageNumber !== 1) return matches
+  const normalizedTitle = normalizePaperSearchText(documentTitle)
+  if (!normalizedTitle) return matches
+  const structuralStart = headings.findIndex((heading) =>
+    /^(?:abstract|(?:\d+(?:\.\d+)*)\.?\s+introduction)$/iu.test(heading.text.replace(/\s+/gu, ' ').trim())
+  )
+  const limit = structuralStart >= 0 ? structuralStart : headings.length
+  for (let start = 0; start < limit; start += 1) {
+    let combined = ''
+    for (let end = start; end < limit; end += 1) {
+      combined = `${combined} ${headings[end].text}`.trim()
+      const normalizedCombined = normalizePaperSearchText(combined)
+      if (normalizedCombined === normalizedTitle) {
+        for (let index = start; index <= end; index += 1) matches.add(index)
+        return matches
+      }
+      if (!normalizedTitle.startsWith(normalizedCombined)) break
+    }
+  }
+  return matches
+}
+
+export interface PaperHeadingInfo {
+  text: string
+  level: 2 | 3
+}
+
+const repairPdfSmallCaps = (value: string): string => value
+  .replace(/\b([A-Z])\s+(?=[A-Z]{2,}\b)/g, '$1')
+  .replace(/\s+/g, ' ')
+  .trim()
+
+export const paperHeadingInfo = (value: string): PaperHeadingInfo | null => {
+  const raw = value.replace(/\s+/g, ' ').trim()
+  if (!raw || raw.length > 130) return null
+  const text = repairPdfSmallCaps(raw)
+  if (/^(?:abstract|introduction|background|related work|method(?:ology)?|approach|experiments?|results?|discussion|conclusion|limitations?|acknowledg(?:e)?ments?|references|appendix|supplementary material)$/i.test(text)) {
+    return { text, level: 2 }
+  }
+  const romanNumbered = text.match(/^([IVXLCDM]+)\.\s+([^.!?,;]{2,110})$/u)
+  if (romanNumbered) return { text, level: 2 }
+  const numbered = text.match(/^(\d+(?:\.\d+)*)\.?\s+(\p{L}[^.!?,;]{1,109})$/u)
+  if (numbered) {
+    const marker = numbered[1]
+    const title = numbered[2]
+    // Affiliation lines and chart ticks often begin with a number too. A real
+    // section label does not contain another standalone numeric marker.
+    if (/(?:^|\s)\d+(?:\s|$)/u.test(title)) return null
+    // Quantities extracted from figures/abstracts (for example
+    // "3.6 million navigation data samples") are prose, not subsection
+    // markers. Numbered English headings start with a title-cased word.
+    if (/^\p{Ll}/u.test(title)) return null
+    return { text, level: /^\d+\.\d+/u.test(marker) ? 3 : 2 }
+  }
+  if (/^[A-Z](?:\.\d+)*\.\s+[^.!?]{2,110}$/u.test(text)) {
+    return { text, level: 3 }
+  }
+  return null
+}
+
+const paperRunInMinorWords = new Set([
+  'a', 'an', 'and', 'as', 'at', 'by', 'for', 'from', 'in', 'into', 'of', 'on', 'or', 'the', 'to', 'via', 'with'
+])
+
+export const paperRunInHeading = (value: string): string | null => {
+  const text = repairPdfSmallCaps(value.replace(/\s+/g, ' ').trim())
+  const match = text.match(/^([A-Z][^.]{2,78}\.)\s+\S/u)
+  if (!match) return null
+  const heading = match[1]
+  const words = heading.slice(0, -1).split(/\s+/u).filter(Boolean)
+  if (words.length < 2 || words.length > 10) return null
+  const significant = words.filter((word) => !paperRunInMinorWords.has(word.toLocaleLowerCase()))
+  const titleLike = significant.filter((word) => /^[A-Z0-9Α-Ω][\p{L}\p{N}'’+\-–—]*$/u.test(word))
+  if (!significant.length || titleLike.length / significant.length < 0.72) return null
+  return heading
+}
+
+export const stripTranslatedRunInHeading = (value: string): string => {
+  const text = value.trim()
+  const match = text.match(/^([^，,；;!?！？\n]{2,60}?[。.:：])\s*([\s\S]{20,})$/u)
+  return match ? match[2].trimStart() : text
+}
+
+export const translatedPaperRunInHeading = (value: string): string | null => {
+  const text = value.trim()
+  const match = text.match(/^([^，,；;!?！？\n]{2,60}?)[。.:：]\s*[\s\S]{20,}$/u)
+  return match?.[1]?.trim() || null
+}
+
+export const paperRunInHeadingLabel = (englishHeading: string, translatedText: string): string => {
+  const english = englishHeading.replace(/[。.:：]\s*$/u, '').trim()
+  const translated = translatedPaperRunInHeading(translatedText)
+  if (!translated || normalizePaperSearchText(translated) === normalizePaperSearchText(english)) return english
+  return `${translated}（${english}）`
+}
+
+export const paperBlocksContinueSentence = (
+  previous: PaperReadingBlock,
+  current: PaperReadingBlock
+): boolean => (previous.pageNumber === current.pageNumber || current.pageNumber === previous.pageNumber + 1) &&
+  previous.kind === 'paragraph' &&
+  current.kind === 'paragraph' &&
+  !/[.!?。！？]$/u.test(previous.english.trim().replace(/['"”’)}]+$/u, '')) &&
+  /^[a-z]/u.test(current.english.trim())
+
+export const paperBlockDocumentOrders = (
+  blocks: PaperReadingBlock[],
+  pageText: string
+): Map<number, number> => {
+  const ordered = [...blocks].sort((left, right) => left.index - right.index)
+  const normalizedPage = normalizePaperSearchText(pageText)
+  const exact = ordered.map((block) => {
+    const needle = normalizePaperSearchText(block.english).slice(0, 64)
+    return needle ? normalizedPage.indexOf(needle) : -1
+  })
+  const result = new Map<number, number>()
+  for (let position = 0; position < ordered.length; position += 1) {
+    if ((exact[position] ?? -1) >= 0) {
+      result.set(ordered[position].index, exact[position])
+      continue
+    }
+    let previous = position - 1
+    while (previous >= 0 && (exact[previous] ?? -1) < 0) previous -= 1
+    let next = position + 1
+    while (next < ordered.length && (exact[next] ?? -1) < 0) next += 1
+    if (previous >= 0 && next < ordered.length) {
+      const progress = (position - previous) / (next - previous)
+      result.set(ordered[position].index, exact[previous] + (exact[next] - exact[previous]) * progress)
+    } else if (previous >= 0) {
+      result.set(ordered[position].index, exact[previous] + (position - previous) / 100)
+    } else if (next < ordered.length) {
+      result.set(ordered[position].index, exact[next] - (next - position) / 100)
+    } else {
+      result.set(ordered[position].index, position)
+    }
+  }
+  return result
 }
 
 const paperPageTexts = (content: string): Map<number, string> => {
@@ -154,68 +394,478 @@ const paperPageTexts = (content: string): Map<number, string> => {
 const paperVisualLabels = (pageText: string): string[] => pageText
   .split(/\n+/)
   .map((line) => line.replace(/\s+/g, ' ').trim())
-  .filter((line) => /^(?:figure|fig\.|table|algorithm)\s*\d+[.:]?\s+/i.test(line))
+  .filter((line) => /^(?:figure|fig\.|table|algorithm)\s*(?:\d+|[IVXLCDM]+)[.:]?\s+/iu.test(line))
   .map((line) => line.slice(0, 220))
 
-const inferPaperVisualSlices = (
+export const paperBlockLooksLikeTable = (block: PaperReadingBlock): boolean => {
+  if (block.kind !== 'paragraph') return false
+  const text = block.english.replace(/\s+/g, ' ').trim()
+  const symbolCells = (text.match(/(?:✓|✔|✗|×|(?:^|\s)[-–—](?=\s|$))/gu) ?? []).length
+  const numericCells = (text.match(/\b\d+(?:\.\d+)?%?/gu) ?? []).length
+  const tableCues = (text.match(/\b(?:method|success rate|average|avg\.?|frequency|token count|horizon|input|data|spatial|object|goal|long)\b/giu) ?? []).length
+  const trainingTableCues = (text.match(/\b(?:stages?|data|tokens?|sequence length|training|image caption|knowledge|ocr|vqa|video|grounding|agent|pre-training|vit|llm)\b/giu) ?? []).length
+  const proseSentences = (text.match(/[.!?](?=\s|$)/gu) ?? []).length
+  const wordCount = text.split(/\s+/u).length
+  // Citations are common in ordinary Related Work prose, especially when PDF
+  // extraction collapses a whole column into one paragraph. They are not table
+  // evidence. Repeated cell-like marks are; tables without them are located from
+  // their caption geometry below instead of guessing from prose.
+  if (proseSentences >= 2 && wordCount >= 40) return false
+  return symbolCells >= 3 ||
+    (numericCells >= 8 && (tableCues >= 2 || (proseSentences === 0 && wordCount <= 34))) ||
+    (proseSentences === 0 && trainingTableCues >= 3 && wordCount <= 22)
+}
+
+export const paperBlockCoveredByVisual = (
+  block: Pick<PaperReadingBlock, 'x' | 'y' | 'width' | 'height'>,
+  visual: PaperVisualSlice
+): boolean => {
+  const centerX = block.x + block.width / 2
+  const centerY = block.y + block.height / 2
+  return centerX >= visual.x && centerX <= visual.x + visual.width &&
+    centerY >= visual.y && centerY <= visual.y + visual.height
+}
+
+const paperVisualIdentity = (value: string): string | null => {
+  const match = value.trim().match(/^(figure|fig\.|table|algorithm|listing)\s*([\dIVXLCDM]+)/iu)
+  if (!match) return null
+  const kind = /^fig/iu.test(match[1]) ? 'figure' : match[1].toLocaleLowerCase()
+  return `${kind}:${match[2].toLocaleUpperCase()}`
+}
+
+export const uniquePaperCaptionBlocks = (blocks: PaperReadingBlock[]): PaperReadingBlock[] => {
+  const identities = new Set<string>()
+  return blocks
+    .filter((block) => block.kind === 'caption')
+    .sort((left, right) => left.index - right.index)
+    .filter((block) => {
+      const identity = paperVisualIdentity(block.english)
+      if (!identity) return false
+      if (identities.has(identity)) return false
+      identities.add(identity)
+      return true
+    })
+}
+
+export const paperVisualInkBounds = (
+  pixels: Uint8ClampedArray,
+  width: number,
+  height: number,
+  anchor?: 'top' | 'bottom'
+): PaperPixelBounds | null => {
+  if (width < 12 || height < 12 || pixels.length < width * height * 4) return null
+  const rowInk = new Uint32Array(height)
+  const columnInk = new Uint32Array(width)
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const offset = (y * width + x) * 4
+      if (pixels[offset + 3] <= 32) continue
+      const red = pixels[offset] ?? 255
+      const green = pixels[offset + 1] ?? 255
+      const blue = pixels[offset + 2] ?? 255
+      const darkest = Math.min(red, green, blue)
+      const lightest = Math.max(red, green, blue)
+      const visibleInk = darkest < 244 || (lightest - darkest > 15 && darkest < 251)
+      if (!visibleInk) continue
+      rowInk[y] += 1
+      columnInk[x] += 1
+    }
+  }
+  const minimumRowInk = Math.max(2, Math.floor(width * 0.0025))
+  const minimumColumnInk = Math.max(2, Math.floor(height * 0.0025))
+  let activeRows = Array.from(rowInk, (count, index) => count >= minimumRowInk ? index : -1).filter((index) => index >= 0)
+  if (anchor && activeRows.length) {
+    // Table rows often have wider blank bands than figure internals. Treat
+    // those rows as one visual, while still separating prose/headings that sit
+    // noticeably farther from the figure or table.
+    const gapLimit = Math.max(8, Math.min(18, Math.round(height * 0.09)))
+    const bands: Array<{ start: number; end: number; ink: number }> = []
+    for (const row of activeRows) {
+      const previous = bands.at(-1)
+      if (previous && row - previous.end <= gapLimit) {
+        previous.end = row
+        previous.ink += rowInk[row] ?? 0
+      } else {
+        bands.push({ start: row, end: row, ink: rowInk[row] ?? 0 })
+      }
+    }
+    const substantial = bands.filter((band) => {
+      const bandHeight = band.end - band.start + 1
+      return bandHeight >= height * 0.045 || (bandHeight >= 3 && band.ink >= width * 0.7)
+    })
+    const selected = anchor === 'bottom' ? substantial.at(-1) : substantial[0]
+    if (selected) {
+      activeRows = activeRows.filter((row) => row >= selected.start && row <= selected.end)
+      columnInk.fill(0)
+      for (const y of activeRows) {
+        for (let x = 0; x < width; x += 1) {
+          const offset = (y * width + x) * 4
+          if (pixels[offset + 3] <= 32) continue
+          const red = pixels[offset] ?? 255
+          const green = pixels[offset + 1] ?? 255
+          const blue = pixels[offset + 2] ?? 255
+          const darkest = Math.min(red, green, blue)
+          const lightest = Math.max(red, green, blue)
+          if (darkest < 244 || (lightest - darkest > 15 && darkest < 251)) columnInk[x] += 1
+        }
+      }
+    }
+  }
+  const activeColumns = Array.from(columnInk, (count, index) => count >= minimumColumnInk ? index : -1).filter((index) => index >= 0)
+  if (!activeRows.length || !activeColumns.length) return null
+  const padding = Math.max(3, Math.round(Math.min(width, height) * 0.012))
+  const x = Math.max(0, (activeColumns[0] ?? 0) - padding)
+  const y = Math.max(0, (activeRows[0] ?? 0) - padding)
+  const right = Math.min(width, (activeColumns.at(-1) ?? width - 1) + padding + 1)
+  const bottom = Math.min(height, (activeRows.at(-1) ?? height - 1) + padding + 1)
+  if (right - x < width * 0.08 || bottom - y < height * 0.05) return null
+  return { x, y, width: right - x, height: bottom - y }
+}
+
+export const paperTableBottomRule = (
+  pixels: Uint8ClampedArray,
+  width: number,
+  height: number
+): number | null => {
+  if (width < 8 || height < 8 || pixels.length < width * height * 4) return null
+  const ruleRows: number[] = []
+  for (let y = 0; y < height; y += 1) {
+    let longestRun = 0
+    let currentRun = 0
+    let darkPixels = 0
+    for (let x = 0; x < width; x += 1) {
+      const offset = (y * width + x) * 4
+      const dark = pixels[offset + 3] > 32 && pixels[offset] + pixels[offset + 1] + pixels[offset + 2] < 570
+      if (dark) {
+        darkPixels += 1
+        currentRun += 1
+        longestRun = Math.max(longestRun, currentRun)
+      } else {
+        currentRun = 0
+      }
+    }
+    if (longestRun >= width * 0.42 && darkPixels >= width * 0.36) ruleRows.push(y)
+  }
+  if (!ruleRows.length) return null
+  const bottom = ruleRows.at(-1) ?? 0
+  // A top border alone is not enough evidence. Academic tables have at least
+  // one separator/bottom rule well inside the proposed crop.
+  if (bottom < height * 0.28) return null
+  return Math.min(height, bottom + 4)
+}
+
+export const inferPaperVisualSlices = (
   page: PaperLayoutPage,
   blocks: PaperReadingBlock[],
   labels: string[]
 ): PaperVisualSlice[] => {
   if (!labels.length) return []
-  const top = page.height * 0.065
+  const top = page.height * 0.06
   const bottom = page.height * 0.93
-  const intervals = blocks
-    .map((block) => ({ start: Math.max(top, block.y - 5), end: Math.min(bottom, block.y + block.height + 5) }))
-    .filter((entry) => entry.end > entry.start)
-    .sort((left, right) => left.start - right.start)
-  const merged: Array<{ start: number; end: number }> = []
-  for (const interval of intervals) {
-    const previous = merged.at(-1)
-    if (previous && interval.start <= previous.end + 5) previous.end = Math.max(previous.end, interval.end)
-    else merged.push({ ...interval })
-  }
-  const gaps: Array<{ start: number; end: number; score: number }> = []
-  let cursor = top
-  for (const interval of merged) {
-    if (interval.start - cursor >= page.height * 0.075) {
-      gaps.push({ start: cursor, end: interval.start, score: interval.start - cursor })
+  const margin = page.width * 0.045
+  const gutter = page.width * 0.018
+  const columnWidth = (page.width - margin * 2 - gutter) / 2
+  const tableBlocks = blocks.filter(paperBlockLooksLikeTable).sort((left, right) => left.y - right.y)
+  const captionBlocks = uniquePaperCaptionBlocks(blocks).sort((left, right) => left.y - right.y)
+  const usedTableBlocks = new Set<number>()
+  const usedLabels = new Set<number>()
+
+  const visualAdjacentToCaption = (
+    caption: PaperReadingBlock,
+    label: string,
+    kind: 'figure' | 'table' | 'algorithm'
+  ): PaperVisualSlice | null => {
+    // Captions are a reliable anchor, but venues disagree about table-caption
+    // placement and figures vary greatly in height. Build both adjacent free
+    // regions from the actual PDF text geometry instead of assuming a fixed
+    // direction or aspect ratio. The raster pass below trims their whitespace.
+    const xPadding = page.width * 0.014
+    let x = Math.max(margin, caption.x - xPadding)
+    let right = Math.min(page.width - margin, caption.x + caption.width + xPadding)
+    const captionBottom = caption.y + caption.height
+    if (kind === 'algorithm') {
+      const laneCenter = caption.x + caption.width / 2
+      const laneLeft = laneCenter < page.width / 2 ? margin : page.width / 2 + gutter / 2
+      const laneRight = laneCenter < page.width / 2 ? page.width / 2 - gutter / 2 : page.width - margin
+      const nextBlock = blocks
+        .filter((block) => block.index !== caption.index && block.y >= captionBottom && block.x + block.width / 2 >= laneLeft && block.x + block.width / 2 <= laneRight)
+        .sort((left, rightBlock) => left.y - rightBlock.y)[0]
+      const end = Math.min(bottom, (nextBlock?.y ?? bottom) - page.height * 0.012)
+      if (end - caption.y < page.height * 0.08) return null
+      return {
+        label,
+        hideCaption: true,
+        disableAutoTrim: true,
+        x: laneLeft,
+        y: Math.max(top, caption.y - page.height * 0.008),
+        width: laneRight - laneLeft,
+        height: end - Math.max(top, caption.y - page.height * 0.008)
+      }
     }
-    cursor = Math.max(cursor, interval.end)
+    const initiallyOverlapsLane = (block: PaperReadingBlock): boolean => {
+      const overlap = Math.max(0, Math.min(right, block.x + block.width) - Math.max(x, block.x))
+      return overlap / Math.max(1, Math.min(right - x, block.width)) >= 0.24
+    }
+    const nearbyTableAnchor = kind === 'table'
+      ? tableBlocks
+        .filter(initiallyOverlapsLane)
+        .map((block) => {
+          const center = block.y + block.height / 2
+          const blockSide = center < caption.y ? 'above' as const : 'below' as const
+          const distance = blockSide === 'above' ? caption.y - (block.y + block.height) : block.y - captionBottom
+          return { block, blockSide, distance: Math.max(0, distance) }
+        })
+        .filter((entry) => entry.distance <= page.height * 0.18)
+        .sort((left, rightBlock) => left.distance - rightBlock.distance)[0]
+      : undefined
+    // Extracted table cells give us a second geometric signal. Union their
+    // horizontal extent with the caption lane so the outer columns cannot be
+    // clipped when a caption is narrower than its table.
+    if (nearbyTableAnchor) {
+      x = Math.max(margin, Math.min(x, nearbyTableAnchor.block.x - xPadding))
+      right = Math.min(page.width - margin, Math.max(right, nearbyTableAnchor.block.x + nearbyTableAnchor.block.width + xPadding))
+    }
+    const overlapsLane = (block: PaperReadingBlock): boolean => {
+      const overlap = Math.max(0, Math.min(right, block.x + block.width) - Math.max(x, block.x))
+      return overlap / Math.max(1, Math.min(right - x, block.width)) >= 0.24
+    }
+    const blockers = blocks.filter((block) =>
+      block.index !== caption.index && !paperBlockLooksLikeTable(block) && overlapsLane(block)
+    )
+    const nearestAbove = blockers
+      .filter((block) => block.y + block.height <= caption.y + page.height * 0.006)
+      .sort((left, rightBlock) => (rightBlock.y + rightBlock.height) - (left.y + left.height))[0]
+    const nearestBelow = blockers
+      .filter((block) => block.y >= captionBottom - page.height * 0.006)
+      .sort((left, rightBlock) => left.y - rightBlock.y)[0]
+    // Leave only a hairline gap at the caption boundary. Larger padding clipped
+    // bottom legends such as Figure 4's “Inference Efficiency” label and Figure
+    // 5's panel names. Raster segmentation removes any remaining caption ink.
+    const edgePadding = Math.max(1, page.height * 0.002)
+    const above = {
+      start: Math.max(top, (nearestAbove ? nearestAbove.y + nearestAbove.height : top) + edgePadding),
+      end: Math.max(top, caption.y - edgePadding)
+    }
+    const below = {
+      start: Math.min(bottom, captionBottom + edgePadding),
+      end: Math.min(bottom, (nearestBelow?.y ?? bottom) - edgePadding)
+    }
+    const aboveHeight = above.end - above.start
+    const belowHeight = below.end - below.start
+    const minimumHeight = page.height * 0.035
+
+    let side: 'above' | 'below' = 'above'
+    if (kind === 'table') {
+      side = nearbyTableAnchor?.blockSide ?? (aboveHeight >= belowHeight ? 'above' : 'below')
+    } else if (aboveHeight < minimumHeight && belowHeight >= minimumHeight) {
+      side = 'below'
+    }
+
+    let selected = side === 'above' ? above : below
+    if (selected.end - selected.start < minimumHeight) {
+      const alternative = side === 'above' ? below : above
+      if (alternative.end - alternative.start < minimumHeight) return null
+      selected = alternative
+    }
+    return {
+      label,
+      inkAnchor: side === 'above' ? 'bottom' : 'top',
+      x,
+      y: selected.start,
+      width: right - x,
+      height: selected.end - selected.start
+    }
   }
-  if (bottom - cursor >= page.height * 0.075) gaps.push({ start: cursor, end: bottom, score: bottom - cursor })
+
+  const captionFigureVisuals = labels.flatMap((label, labelIndex): PaperVisualSlice[] => {
+    if (!/^(?:figure|fig\.)\s*(?:\d+|[IVXLCDM]+)\b/iu.test(label)) return []
+    const normalizedLabel = normalizePaperSearchText(label).slice(0, 72)
+    const caption = captionBlocks.find((block) => normalizePaperSearchText(block.english).startsWith(normalizedLabel))
+    if (!caption) return []
+    const visual = visualAdjacentToCaption(caption, label, 'figure')
+    if (!visual) return []
+    usedLabels.add(labelIndex)
+    return [visual]
+  })
+
+  const captionTableVisuals = labels.flatMap((label, labelIndex): PaperVisualSlice[] => {
+    if (!/^table\s*(?:\d+|[IVXLCDM]+)\b/iu.test(label)) return []
+    const normalizedLabel = normalizePaperSearchText(label).slice(0, 72)
+    const caption = captionBlocks.find((block) => normalizePaperSearchText(block.english).startsWith(normalizedLabel))
+    if (!caption) return []
+    const visual = visualAdjacentToCaption(caption, label, 'table')
+    if (!visual) return []
+    usedLabels.add(labelIndex)
+    return [visual]
+  })
+
+  const captionAlgorithmVisuals = labels.flatMap((label, labelIndex): PaperVisualSlice[] => {
+    if (!/^algorithm\s*(?:\d+|[IVXLCDM]+)\b/iu.test(label)) return []
+    const normalizedLabel = normalizePaperSearchText(label).slice(0, 72)
+    const caption = captionBlocks.find((block) => normalizePaperSearchText(block.english).startsWith(normalizedLabel))
+    if (!caption) return []
+    const visual = visualAdjacentToCaption(caption, label, 'algorithm')
+    if (!visual) return []
+    usedLabels.add(labelIndex)
+    return [visual]
+  })
+
+  const legacyTableVisuals = labels.flatMap((label, labelIndex): PaperVisualSlice[] => {
+    if (usedLabels.has(labelIndex) || !/^table\s*(?:\d+|[IVXLCDM]+)\b/iu.test(label)) return []
+    const blockIndex = tableBlocks.findIndex((_block, index) => !usedTableBlocks.has(index))
+    if (blockIndex < 0) return []
+    const block = tableBlocks[blockIndex]
+    usedTableBlocks.add(blockIndex)
+    usedLabels.add(labelIndex)
+    const x = Math.max(margin, block.x - page.width * 0.012)
+    const right = Math.min(page.width - margin, block.x + block.width + page.width * 0.012)
+    const y = Math.max(top, block.y - page.height * 0.085)
+    const end = Math.min(bottom, block.y + block.height + page.height * 0.012)
+    return [{ label, hideCaption: true, x, y, width: right - x, height: Math.max(1, end - y) }]
+  })
+  const remainingLabels = labels.filter((_label, index) => !usedLabels.has(index))
+  const layoutBlocks = blocks.filter((block) => !paperBlockLooksLikeTable(block))
+  const lanes = [
+    { x: margin, width: page.width - margin * 2, lane: 'full' },
+    { x: margin, width: columnWidth, lane: 'left' },
+    { x: margin + columnWidth + gutter, width: columnWidth, lane: 'right' }
+  ]
+  const gaps = lanes.flatMap((lane) => {
+    const laneRight = lane.x + lane.width
+    const intervals = layoutBlocks
+      .filter((block) => {
+        const overlap = Math.max(0, Math.min(laneRight, block.x + block.width) - Math.max(lane.x, block.x))
+        return overlap / Math.max(1, Math.min(lane.width, block.width)) >= 0.55
+      })
+      .map((block) => ({ start: Math.max(top, block.y - 5), end: Math.min(bottom, block.y + block.height + 5) }))
+      .filter((entry) => entry.end > entry.start)
+      .sort((left, right) => left.start - right.start)
+    const merged: Array<{ start: number; end: number }> = []
+    for (const interval of intervals) {
+      const previous = merged.at(-1)
+      if (previous && interval.start <= previous.end + 5) previous.end = Math.max(previous.end, interval.end)
+      else merged.push({ ...interval })
+    }
+    const candidates: Array<{ start: number; end: number; x: number; width: number; score: number; lane: string }> = []
+    let cursor = top
+    for (const interval of merged) {
+      const height = interval.start - cursor
+      if (height >= page.height * 0.075 && height <= page.height * 0.42) {
+        candidates.push({ ...lane, start: cursor, end: interval.start, score: height * lane.width })
+      }
+      cursor = Math.max(cursor, interval.end)
+    }
+    const tailHeight = bottom - cursor
+    if (tailHeight >= page.height * 0.075 && tailHeight <= page.height * 0.42) {
+      candidates.push({ ...lane, start: cursor, end: bottom, score: tailHeight * lane.width })
+    }
+    return candidates
+  })
   const selected = gaps
     .sort((left, right) => right.score - left.score)
-    .slice(0, labels.length)
+    .filter((candidate, index, all) => !all.slice(0, index).some((kept) => {
+      const xOverlap = Math.max(0, Math.min(candidate.x + candidate.width, kept.x + kept.width) - Math.max(candidate.x, kept.x))
+      const yOverlap = Math.max(0, Math.min(candidate.end, kept.end) - Math.max(candidate.start, kept.start))
+      const overlapArea = xOverlap * yOverlap
+      const candidateArea = candidate.width * (candidate.end - candidate.start)
+      return overlapArea / Math.max(1, candidateArea) > 0.72
+    }))
+    .slice(0, remainingLabels.length)
     .sort((left, right) => left.start - right.start)
-  if (!selected.length) {
-    return [{ label: labels[0], x: 0, y: 0, width: page.width, height: page.height }]
-  }
-  return selected.map((gap, index) => ({
-    label: labels[index] ?? `原论文第 ${page.pageNumber} 页图表`,
-    x: page.width * 0.045,
+  // Never fall back to a whole PDF page. A missed figure is recoverable; copying
+  // an entire page duplicates untranslated body text in the Chinese reader.
+  if (!selected.length) return [...captionFigureVisuals, ...captionTableVisuals, ...captionAlgorithmVisuals, ...legacyTableVisuals].sort((left, right) => left.y - right.y)
+  const inferred = selected.map((gap, index) => ({
+    label: remainingLabels[index] ?? `原论文第 ${page.pageNumber} 页图表`,
+    x: gap.x,
     y: Math.max(0, gap.start - 8),
-    width: page.width * 0.91,
+    width: gap.width,
     height: Math.min(page.height - gap.start, gap.end - gap.start + 16)
   }))
+  return [...captionFigureVisuals, ...captionTableVisuals, ...captionAlgorithmVisuals, ...legacyTableVisuals, ...inferred].sort((left, right) => left.y - right.y)
 }
 
-function PaperVisualFigure({ sourceId, page, visual }: { sourceId: string; page: PaperLayoutPage; visual: PaperVisualSlice }) {
+function PaperVisualFigure({
+  sourceId,
+  page,
+  visual,
+  layoutVersion
+}: {
+  sourceId: string
+  page: PaperLayoutPage
+  visual: PaperVisualSlice
+  layoutVersion: number
+}) {
   const asset = page.imageAsset.split('/').map(encodeURIComponent).join('/')
+  const cropKey = `${sourceId}:${layoutVersion}:${page.pageNumber}:${visual.label}:${visual.x}:${visual.y}:${visual.width}:${visual.height}`
+  const [detectedCrop, setDetectedCrop] = useState<{ key: string; bounds: PaperPixelBounds } | null>(null)
+  const [fullPage, setFullPage] = useState(false)
+  const crop = fullPage ? { x: 0, y: 0, width: page.width, height: page.height } :
+    detectedCrop?.key === cropKey ? detectedCrop.bounds : visual
+
+  const refineVisualCrop = (image: HTMLImageElement): void => {
+    if (visual.disableAutoTrim) return
+    if (!image.naturalWidth || !image.naturalHeight) return
+    const scaleX = image.naturalWidth / page.width
+    const scaleY = image.naturalHeight / page.height
+    const sourceX = Math.max(0, Math.floor(visual.x * scaleX))
+    const sourceY = Math.max(0, Math.floor(visual.y * scaleY))
+    const sourceWidth = Math.min(image.naturalWidth - sourceX, Math.max(1, Math.ceil(visual.width * scaleX)))
+    const sourceHeight = Math.min(image.naturalHeight - sourceY, Math.max(1, Math.ceil(visual.height * scaleY)))
+    const canvas = document.createElement('canvas')
+    canvas.width = sourceWidth
+    canvas.height = sourceHeight
+    const context = canvas.getContext('2d', { willReadFrequently: true })
+    if (!context) return
+    try {
+      context.drawImage(image, sourceX, sourceY, sourceWidth, sourceHeight, 0, 0, sourceWidth, sourceHeight)
+      const ink = paperVisualInkBounds(
+        context.getImageData(0, 0, sourceWidth, sourceHeight).data,
+        sourceWidth,
+        sourceHeight,
+        visual.inkAnchor
+      )
+      if (!ink) return
+      setDetectedCrop({
+        key: cropKey,
+        bounds: {
+          x: visual.x + ink.x / scaleX,
+          y: visual.y + ink.y / scaleY,
+          width: Math.min(visual.width, ink.width / scaleX),
+          height: Math.min(visual.height, ink.height / scaleY)
+        }
+      })
+    } catch {
+      // Keep the complete geometry crop when canvas sampling is unavailable.
+    }
+  }
   return (
     <figure className="paper-visual-figure">
-      <div className="paper-visual-crop" style={{ aspectRatio: `${visual.width} / ${visual.height}` }}>
+      <button type="button" data-reader-exclude className="text-button" aria-pressed={fullPage}
+        onClick={() => setFullPage(!fullPage)}>
+        {fullPage ? '返回图表' : `查看原页 · ${page.pageNumber}`}
+      </button>
+      <div className="paper-visual-crop" style={{ aspectRatio: `${crop.width} / ${crop.height}` }}>
         <img
-          src={`zhiji-asset://source/${sourceId}/${asset}`}
+          src={`zhiji-asset://source/${sourceId}/${asset}?v=${layoutVersion}`}
           alt={visual.label}
+          crossOrigin="anonymous"
+          onLoad={(event) => refineVisualCrop(event.currentTarget)}
           style={{
-            width: `${(page.width / visual.width) * 100}%`,
-            left: `${(-visual.x / visual.width) * 100}%`,
-            top: `${(-visual.y / visual.height) * 100}%`
+            width: `${(page.width / crop.width) * 100}%`,
+            left: `${(-crop.x / crop.width) * 100}%`,
+            top: `${(-crop.y / crop.height) * 100}%`
           }}
         />
       </div>
-      <figcaption>{visual.label}</figcaption>
+      {!visual.hideCaption ? (
+        <figcaption
+          className={visual.captionHtml ? 'translated' : undefined}
+          {...(visual.captionHtml
+            ? { dangerouslySetInnerHTML: { __html: visual.captionHtml } }
+            : { children: visual.label })}
+        />
+      ) : null}
     </figure>
   )
 }
@@ -332,16 +982,97 @@ interface ReaderSelectionSnapshot {
   suffix: string
 }
 
-type PaperAnnotationKind = 'highlight-yellow' | 'highlight-green' | 'underline-red' | 'bold' | 'note'
+type PaperAnnotationColor = 'yellow' | 'orange' | 'pink' | 'red' | 'green' | 'cyan' | 'blue' | 'gray'
+type PaperHighlightKind = `highlight-${PaperAnnotationColor}`
+type PaperUnderlineKind = `underline-${PaperAnnotationColor}`
+type PaperAnnotationKind = PaperHighlightKind | PaperUnderlineKind | 'bold' | 'note'
+
+interface PaperAnnotationColorOption {
+  id: string
+  label: string
+  color: string
+}
+
+const paperThemeColorColumns = [
+  { id: 'paper', label: '纸色', chroma: 0.008, hue: 88 },
+  { id: 'ink', label: '墨色', chroma: 0.014, hue: 156 },
+  { id: 'sand', label: '沙色', chroma: 0.04, hue: 88 },
+  { id: 'navy', label: '藏青', chroma: 0.105, hue: 255 },
+  { id: 'blue', label: '蓝色', chroma: 0.115, hue: 245 },
+  { id: 'red', label: '红色', chroma: 0.13, hue: 29 },
+  { id: 'green', label: '绿色', chroma: 0.11, hue: 145 },
+  { id: 'purple', label: '紫色', chroma: 0.1, hue: 310 },
+  { id: 'cyan', label: '青色', chroma: 0.1, hue: 210 },
+  { id: 'orange', label: '橙色', chroma: 0.12, hue: 60 }
+] as const
+
+const paperThemeColorRows = [
+  { label: '极浅', lightness: 96, chroma: 0.24 },
+  { label: '浅', lightness: 89, chroma: 0.38 },
+  { label: '柔和', lightness: 78, chroma: 0.58 },
+  { label: '标准', lightness: 66, chroma: 0.82 },
+  { label: '深', lightness: 51, chroma: 1 },
+  { label: '极深', lightness: 34, chroma: 0.72 }
+] as const
+
+const paperThemeAnnotationColors: PaperAnnotationColorOption[] = paperThemeColorRows.flatMap((row, rowIndex) => (
+  paperThemeColorColumns.map((column) => ({
+    id: `theme-${column.id}-${rowIndex}`,
+    label: `${row.label}${column.label}`,
+    color: `oklch(${row.lightness}% ${(column.chroma * row.chroma).toFixed(3)} ${column.hue})`
+  }))
+))
+
+const paperStandardAnnotationColors: PaperAnnotationColorOption[] = [
+  { id: 'standard-red', label: '红色', color: 'oklch(53% 0.19 29)' },
+  { id: 'standard-coral', label: '珊瑚红', color: 'oklch(60% 0.18 25)' },
+  { id: 'standard-orange', label: '橙色', color: 'oklch(67% 0.17 60)' },
+  { id: 'standard-yellow', label: '黄色', color: 'oklch(88% 0.16 96)' },
+  { id: 'standard-lime', label: '青柠色', color: 'oklch(76% 0.17 130)' },
+  { id: 'standard-green', label: '绿色', color: 'oklch(62% 0.17 150)' },
+  { id: 'standard-cyan', label: '青色', color: 'oklch(70% 0.14 210)' },
+  { id: 'standard-blue', label: '蓝色', color: 'oklch(57% 0.17 250)' },
+  { id: 'standard-navy', label: '深蓝色', color: 'oklch(39% 0.13 260)' },
+  { id: 'standard-purple', label: '紫色', color: 'oklch(52% 0.16 310)' }
+]
+
+const paperAnnotationColors = [...paperThemeAnnotationColors, ...paperStandardAnnotationColors]
+const legacyPaperAnnotationColorIds: Record<PaperAnnotationColor, string> = {
+  yellow: 'standard-yellow',
+  orange: 'standard-orange',
+  pink: 'theme-red-1',
+  red: 'standard-red',
+  green: 'standard-green',
+  cyan: 'standard-cyan',
+  blue: 'standard-blue',
+  gray: 'theme-ink-3'
+}
+const paperAnnotationColor = (id: string): PaperAnnotationColorOption => (
+  paperAnnotationColors.find((color) => color.id === id)
+    ?? paperAnnotationColors.find((color) => color.id === legacyPaperAnnotationColorIds[id as PaperAnnotationColor])
+    ?? paperStandardAnnotationColors[3]
+)
+
+const paperAnnotationHighlightName = (colorId: string): string => `zhiji-paper-highlight-${colorId}`
+const paperAnnotationUnderlineName = (colorId: string): string => `zhiji-paper-underline-${colorId}`
 
 interface PaperAnnotation {
   id: string
   kind: PaperAnnotationKind
+  colorId?: string
   quote: string
   snapshot: ReaderSelectionSnapshot
   blockIndex: number | null
+  blockSnapshot?: ReaderSelectionSnapshot | null
   note: string | null
   createdAt: string
+}
+
+interface FloatingPaperAnnotationPosition {
+  left: number
+  top: number
+  placement: 'above' | 'below'
+  paletteWidth: number
 }
 
 interface HighlightRegistryLike {
@@ -459,6 +1190,71 @@ const restoreReaderRange = (root: HTMLElement, snapshot: ReaderSelectionSnapshot
   return rangeFromReaderOffsets(root, start, end)
 }
 
+const rangeFromReaderQuote = (root: HTMLElement, quote: string): Range | null => {
+  const indexedQuote = quote.trim()
+  if (!indexedQuote) return null
+  const index = readerTextIndex(root)
+  const start = index.text.indexOf(indexedQuote)
+  return start >= 0 ? rangeFromReaderOffsets(root, start, start + indexedQuote.length) : null
+}
+
+const restorePaperAnnotationRange = (root: HTMLElement, annotation: PaperAnnotation): Range | null => {
+  const block = annotation.blockIndex === null
+    ? null
+    : Array.from(root.querySelectorAll<HTMLElement>('[data-block-index]'))
+        .find((element) => Number(element.dataset.blockIndex) === annotation.blockIndex) ?? null
+
+  if (block) {
+    const blockRange = annotation.blockSnapshot
+      ? restoreReaderRange(block, annotation.blockSnapshot)
+      : null
+    if (blockRange) return blockRange
+    const quoteRange = rangeFromReaderQuote(block, annotation.snapshot.indexedText)
+      ?? rangeFromReaderQuote(block, annotation.quote)
+    if (quoteRange) return quoteRange
+  }
+
+  return restoreReaderRange(root, annotation.snapshot)
+    ?? rangeFromReaderQuote(root, annotation.snapshot.indexedText)
+    ?? rangeFromReaderQuote(root, annotation.quote)
+}
+
+const paperAnnotationRegistryNames = [
+  ...paperAnnotationColors.map((color) => paperAnnotationHighlightName(color.id)),
+  ...paperAnnotationColors.map((color) => paperAnnotationUnderlineName(color.id)),
+  'zhiji-paper-bold',
+  'zhiji-paper-note'
+]
+
+const clearPaperAnnotationHighlights = (): void => {
+  const registry = (globalThis.CSS as unknown as { highlights?: HighlightRegistryLike } | undefined)?.highlights
+  paperAnnotationRegistryNames.forEach((name) => registry?.delete(name))
+}
+
+const syncPaperAnnotationHighlights = (root: HTMLElement, annotations: PaperAnnotation[]): void => {
+  const registry = (globalThis.CSS as unknown as { highlights?: HighlightRegistryLike } | undefined)?.highlights
+  const HighlightClass = (window as unknown as { Highlight?: HighlightConstructorLike }).Highlight
+  clearPaperAnnotationHighlights()
+  if (!registry || !HighlightClass) return
+
+  const grouped = new Map<string, Range[]>()
+  for (const annotation of annotations) {
+    const range = restorePaperAnnotationRange(root, annotation)
+    if (!range) continue
+    const legacyColor = annotation.kind.includes('-') ? annotation.kind.split('-').at(-1) as PaperAnnotationColor : null
+    const colorId = paperAnnotationColor(annotation.colorId ?? (legacyColor ? legacyPaperAnnotationColorIds[legacyColor] : 'standard-yellow')).id
+    const name = annotation.kind.startsWith('highlight-')
+      ? paperAnnotationHighlightName(colorId)
+      : annotation.kind.startsWith('underline-')
+        ? paperAnnotationUnderlineName(colorId)
+        : annotation.kind === 'bold'
+          ? 'zhiji-paper-bold'
+          : 'zhiji-paper-note'
+    grouped.set(name, [...(grouped.get(name) ?? []), range])
+  }
+  for (const [name, ranges] of grouped) registry.set(name, new HighlightClass(...ranges))
+}
+
 const textBoundaryAtPoint = (x: number, y: number, root: HTMLElement | null): TextBoundary | null => {
   if (!root) return null
   const position = document.caretPositionFromPoint?.(x, y)
@@ -490,6 +1286,7 @@ const rangeBetween = (first: TextBoundary, second: TextBoundary): Range | null =
 const paperReadingRevision = (reading: PaperReadingData | null): string => reading
   ? JSON.stringify([
       reading.sourceId,
+      reading.layoutVersion,
       reading.translationStatus,
       reading.translationError,
       reading.completedBlocks,
@@ -523,9 +1320,23 @@ const draftReady = (draft: KnowledgeCardDraft): boolean =>
 
 const sanitizeDraft = (draft: KnowledgeCardDraft, cards: KnowledgeCardSummary[]): KnowledgeCardDraft => ({
   ...draft,
-  aliases: [],
   relationTitles: canonicalDraftRelationTitles(draft.relationTitles, cards, draft.suggestedExistingCardId)
 })
+
+const cardChange = (candidate: CompletionCandidate, cards: KnowledgeCardSummary[]) => ({
+  decision: candidate.decision,
+  cardId: candidate.decision === 'supplement' ? candidate.draft.suggestedExistingCardId ?? undefined : undefined,
+  draft: sanitizeDraft(candidate.draft, cards)
+})
+
+const renameCandidate = (candidate: CompletionCandidate, title: string): CompletionCandidate => {
+  const draft = renameKnowledgeDraft(candidate.draft, title)
+  return {
+    ...candidate,
+    draft,
+    decision: draft.suggestedExistingCardId ? candidate.decision : 'create'
+  }
+}
 
 interface KnowledgeMarkdownEditorProps {
   body: string
@@ -534,15 +1345,29 @@ interface KnowledgeMarkdownEditorProps {
 }
 
 function KnowledgeMarkdownEditor({ body, onChange, compact = false }: KnowledgeMarkdownEditorProps) {
+  const normalizedBody = toKnowledgeMarkdown(body)
+  const [editing, setEditing] = useState(() => !normalizedBody)
   return (
-    <label className={`field knowledge-markdown-editor${compact ? ' compact' : ''}`}>
-      <span>知识正文</span>
-      <textarea
-        rows={compact ? 7 : 12}
-        value={toKnowledgeMarkdown(body)}
-        onChange={(event) => onChange(event.target.value)}
-      />
-    </label>
+    <div className={`field knowledge-markdown-editor${compact ? ' compact' : ''}`}>
+      <div className="knowledge-markdown-editor-heading">
+        <span>知识正文</span>
+        <button type="button" onClick={() => setEditing((current) => !current)}>
+          {editing ? '完成编辑' : '编辑正文'}
+        </button>
+      </div>
+      {editing ? (
+        <textarea
+          aria-label="知识正文 Markdown"
+          rows={compact ? 7 : 12}
+          value={normalizedBody}
+          onChange={(event) => onChange(event.target.value)}
+        />
+      ) : (
+        <div className="knowledge-markdown-preview">
+          <KnowledgeBodyView body={normalizedBody} compact={compact} />
+        </div>
+      )}
+    </div>
   )
 }
 
@@ -574,6 +1399,25 @@ function AutomaticRelations({ titles, cards, excludedCardId, onOpenCard }: Autom
   )
 }
 
+function CandidateMergeNotice({ candidate, onOpenCard }: {
+  candidate: CompletionCandidate
+  onOpenCard: (card: KnowledgeCard | string) => void
+}) {
+  const cardId = candidate.draft.suggestedExistingCardId
+  const cardTitle = candidate.draft.suggestedExistingCardTitle
+  if (!cardId || !cardTitle) return null
+  return (
+    <div className="candidate-merge-notice" role="status">
+      <span>
+        {candidate.decision === 'supplement'
+          ? <>下方只显示本次新增内容，保存后追加到「{cardTitle}」。</>
+          : <>将另建「{candidate.draft.title}」，不会改动已有卡「{cardTitle}」。</>}
+      </span>
+      <button type="button" onClick={() => onOpenCard(cardId)}>查看已有卡</button>
+    </div>
+  )
+}
+
 export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, onOpenSettings, notify }: Props) {
   const [source, setSource] = useState<SourceDetail | null>(null)
   const [viewMode, setViewMode] = useState<ReadingViewMode>('reader')
@@ -591,6 +1435,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
   const [selectedCard, setSelectedCard] = useState<KnowledgeCard | null>(null)
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [question, setQuestion] = useState('')
+  const [speechInputState, setSpeechInputState] = useState<SpeechInputState>('idle')
   const [selectedText, setSelectedText] = useState('')
   const [streamingId, setStreamingId] = useState<string | null>(null)
   const [explanationCandidates, setExplanationCandidates] = useState<CompletionCandidate[] | null>(null)
@@ -608,7 +1453,12 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
   const [organizeError, setOrganizeError] = useState<string | null>(null)
   const [sourceAnalysis, setSourceAnalysis] = useState<SourceKnowledgeDrafts | null>(null)
   const [paperReading, setPaperReading] = useState<PaperReadingData | null>(null)
+  const [translationAttempt, setTranslationAttempt] = useState(0)
   const [paperAnnotations, setPaperAnnotations] = useState<PaperAnnotation[]>([])
+  const [floatingAnnotationPosition, setFloatingAnnotationPosition] = useState<FloatingPaperAnnotationPosition | null>(null)
+  const [highlightColor, setHighlightColor] = useState('standard-yellow')
+  const [underlineColor, setUnderlineColor] = useState('standard-red')
+  const [annotationPalette, setAnnotationPalette] = useState<'highlight' | 'underline' | null>(null)
   const [annotationNoteOpen, setAnnotationNoteOpen] = useState(false)
   const [annotationNote, setAnnotationNote] = useState('')
   const workspaceRef = useRef<HTMLDivElement>(null)
@@ -620,17 +1470,125 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
   const readerSelectionLockedRef = useRef(false)
   const readerSelectionStartRef = useRef<TextBoundary | null>(null)
   const readerSelectionSnapshotRef = useRef<ReaderSelectionSnapshot | null>(null)
-  const readerSelectionRestoringRef = useRef(false)
+  const readerSelectionGenerationRef = useRef(0)
   const deferredPaperReadingRef = useRef<PaperReadingData | null | undefined>(undefined)
   const paperReadingRevisionRef = useRef('')
+  const paperAnnotationsRef = useRef<PaperAnnotation[]>([])
   const deferredSourceAnalysisRef = useRef<SourceKnowledgeDrafts | undefined>(undefined)
   const sourceAnalysisRevisionRef = useRef('')
   const deferredSourceDetailRef = useRef<SourceDetail | undefined>(undefined)
   const chatEndRef = useRef<HTMLDivElement>(null)
-  const pendingInteractionRef = useRef<{ question: string; selectedText: string | null } | null>(null)
-  const streamingAnswerRef = useRef('')
   const analysisRequestedRef = useRef<string | null>(null)
   const autoArchiveRequestedRef = useRef<string | null>(null)
+  const speechRecordingRef = useRef<ActiveSpeechRecording | null>(null)
+  const speechTimeoutRef = useRef<number | null>(null)
+
+  paperAnnotationsRef.current = paperAnnotations
+
+  const clearSpeechTimeout = useCallback((): void => {
+    if (speechTimeoutRef.current === null) return
+    window.clearTimeout(speechTimeoutRef.current)
+    speechTimeoutRef.current = null
+  }, [])
+
+  const releaseSpeechRecording = useCallback(async (recording: ActiveSpeechRecording): Promise<void> => {
+    recording.processor.onaudioprocess = null
+    recording.source.disconnect()
+    recording.processor.disconnect()
+    for (const track of recording.stream.getTracks()) track.stop()
+    if (recording.context.state !== 'closed') await recording.context.close().catch(() => undefined)
+  }, [])
+
+  const stopSpeechInput = useCallback(async (shouldTranscribe = true): Promise<void> => {
+    const recording = speechRecordingRef.current
+    if (!recording) return
+    speechRecordingRef.current = null
+    clearSpeechTimeout()
+    if (shouldTranscribe) setSpeechInputState('transcribing')
+    await releaseSpeechRecording(recording)
+    if (!shouldTranscribe) {
+      setSpeechInputState('idle')
+      return
+    }
+
+    const sampleCount = recording.chunks.reduce((total, chunk) => total + chunk.length, 0)
+    if (performance.now() - recording.startedAt < 350 || sampleCount < recording.sampleRate * 0.25) {
+      setSpeechInputState('idle')
+      notify('录音太短，请说完后再停止', 'neutral')
+      return
+    }
+
+    try {
+      const wav = encodeMonoWav(recording.chunks, recording.sampleRate)
+      const transcript = await window.zhiji.transcribeSpeech(new Uint8Array(wav))
+      setQuestion((current) => appendSpeechTranscript(current, transcript))
+      notify('语音已转成文字，你可以确认后发送', 'success')
+    } catch (error) {
+      notify(errorMessage(error), 'error')
+    } finally {
+      setSpeechInputState('idle')
+    }
+  }, [clearSpeechTimeout, notify, releaseSpeechRecording])
+
+  const startSpeechInput = useCallback(async (): Promise<void> => {
+    if (speechRecordingRef.current || speechInputState !== 'idle') return
+    if (!navigator.mediaDevices?.getUserMedia) {
+      notify('当前系统不支持麦克风输入', 'error')
+      return
+    }
+    setSpeechInputState('requesting')
+    let stream: MediaStream | null = null
+    let context: AudioContext | null = null
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true
+        }
+      })
+      context = new AudioContext({ latencyHint: 'interactive' })
+      await context.resume()
+      const sourceNode = context.createMediaStreamSource(stream)
+      const processor = context.createScriptProcessor(4096, 1, 1)
+      const chunks: Float32Array[] = []
+      processor.onaudioprocess = (event) => {
+        chunks.push(new Float32Array(event.inputBuffer.getChannelData(0)))
+      }
+      sourceNode.connect(processor)
+      processor.connect(context.destination)
+      speechRecordingRef.current = {
+        stream,
+        context,
+        source: sourceNode,
+        processor,
+        chunks,
+        sampleRate: context.sampleRate,
+        startedAt: performance.now()
+      }
+      setSpeechInputState('recording')
+      speechTimeoutRef.current = window.setTimeout(() => {
+        void stopSpeechInput(true)
+      }, maximumSpeechRecordingMs)
+    } catch (error) {
+      for (const track of stream?.getTracks() ?? []) track.stop()
+      if (context && context.state !== 'closed') await context.close().catch(() => undefined)
+      setSpeechInputState('idle')
+      const denied = error instanceof DOMException && ['NotAllowedError', 'SecurityError'].includes(error.name)
+      notify(
+        denied
+          ? '需要麦克风权限，请在“系统设置 → 隐私与安全性 → 麦克风”中允许知迹。'
+          : errorMessage(error),
+        'error'
+      )
+    }
+  }, [notify, speechInputState, stopSpeechInput])
+
+  const toggleSpeechInput = (): void => {
+    if (speechRecordingRef.current) void stopSpeechInput(true)
+    else void startSpeechInput()
+  }
 
   const commitPaperReading = useCallback((reading: PaperReadingData | null): void => {
     const revision = paperReadingRevision(reading)
@@ -682,20 +1640,27 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     if (deferredSource) setSource(deferredSource)
   }, [commitPaperReading, commitSourceAnalysis])
 
-  const restoreLockedReaderSelection = useCallback((): void => {
-    if (!readerSelectionLockedRef.current || readerSelectionRestoringRef.current) return
+  const restoreLockedReaderSelection = useCallback((
+    generation: number,
+    snapshot: ReaderSelectionSnapshot | null
+  ): void => {
+    if (!readerSelectionLockedRef.current || !snapshot) return
+    if (readerSelectionGenerationRef.current !== generation) return
+    if (readerSelectionSnapshotRef.current !== snapshot) return
     const root = readerRef.current
-    const snapshot = readerSelectionSnapshotRef.current
-    if (!root || !snapshot || selectedTextInside(root) === snapshot.text) return
+    if (!root) return
+    const currentSelection = window.getSelection()
+    if (
+      currentSelection
+      && !currentSelection.isCollapsed
+      && currentSelection.anchorNode
+      && !root.contains(currentSelection.anchorNode)
+    ) return
+    if (selectedTextInside(root) === snapshot.text) return
     const range = restoreReaderRange(root, snapshot)
     if (!range) return
-    readerSelectionRestoringRef.current = true
-    const selection = window.getSelection()
-    selection?.removeAllRanges()
-    selection?.addRange(range)
-    window.queueMicrotask(() => {
-      readerSelectionRestoringRef.current = false
-    })
+    currentSelection?.removeAllRanges()
+    currentSelection?.addRange(range)
   }, [])
 
   const loadSource = useCallback(async () => {
@@ -728,7 +1693,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     readerSelectionLockedRef.current = false
     readerSelectionStartRef.current = null
     readerSelectionSnapshotRef.current = null
-    readerSelectionRestoringRef.current = false
+    readerSelectionGenerationRef.current += 1
     deferredPaperReadingRef.current = undefined
     paperReadingRevisionRef.current = ''
     deferredSourceAnalysisRef.current = undefined
@@ -740,6 +1705,13 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
   useEffect(() => {
     void loadSource().catch((error) => notify(errorMessage(error), 'error'))
   }, [loadSource, notify])
+
+  useEffect(() => () => {
+    const recording = speechRecordingRef.current
+    speechRecordingRef.current = null
+    clearSpeechTimeout()
+    if (recording) void releaseSpeechRecording(recording)
+  }, [sourceId, clearSpeechTimeout, releaseSpeechRecording])
 
   useEffect(() => {
     window.localStorage.setItem(aiPaneWidthStorageKey, String(Math.round(aiPaneWidth)))
@@ -761,18 +1733,24 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
       return
     }
     let disposed = false
+    let timer: number | undefined
     const loadPaper = async (): Promise<void> => {
       const reading = await window.zhiji.getPaperReading(source.id)
       if (disposed) return
       receivePaperReading(reading)
+      if (reading && ['idle', 'translating'].includes(reading.translationStatus)) {
+        timer = window.setTimeout(poll, 1400)
+      }
     }
-    void loadPaper().catch((error) => notify(errorMessage(error), 'error'))
-    const timer = window.setInterval(() => void loadPaper().catch(() => undefined), 1400)
+    const poll = (): void => {
+      void loadPaper().catch((error) => { if (!disposed) notify(errorMessage(error), 'error') })
+    }
+    poll()
     return () => {
       disposed = true
-      window.clearInterval(timer)
+      window.clearTimeout(timer)
     }
-  }, [source?.id, source?.platform, notify, receivePaperReading])
+  }, [source?.id, source?.platform, notify, receivePaperReading, translationAttempt])
 
   useEffect(() => {
     const releaseSelectionLock = (event: PointerEvent): void => {
@@ -784,57 +1762,116 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
       readerSelectionRef.current = ''
       readerSelectionLockedRef.current = false
       readerSelectionSnapshotRef.current = null
+      readerSelectionGenerationRef.current += 1
+      setFloatingAnnotationPosition(null)
+      setAnnotationPalette(null)
+      setAnnotationNoteOpen(false)
       flushDeferredReaderUpdates()
     }
     document.addEventListener('pointerdown', releaseSelectionLock, true)
     return () => document.removeEventListener('pointerdown', releaseSelectionLock, true)
   }, [flushDeferredReaderUpdates])
 
+  useEffect(() => {
+    if (!floatingAnnotationPosition && !annotationPalette) return
+    const handleAnnotationKeys = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return
+      setAnnotationPalette(null)
+      setFloatingAnnotationPosition(null)
+      setAnnotationNoteOpen(false)
+      setAnnotationNote('')
+      readerSelectionRef.current = ''
+      readerSelectionLockedRef.current = false
+      readerSelectionSnapshotRef.current = null
+      readerSelectionGenerationRef.current += 1
+      window.getSelection()?.removeAllRanges()
+      flushDeferredReaderUpdates()
+    }
+    const closeAnnotationPalette = (event: PointerEvent): void => {
+      if (!annotationPalette) return
+      const target = event.target
+      if (target instanceof Element && target.closest('.paper-floating-annotation-toolbar')) return
+      setAnnotationPalette(null)
+    }
+    document.addEventListener('keydown', handleAnnotationKeys)
+    document.addEventListener('pointerdown', closeAnnotationPalette, true)
+    return () => {
+      document.removeEventListener('keydown', handleAnnotationKeys)
+      document.removeEventListener('pointerdown', closeAnnotationPalette, true)
+    }
+  }, [annotationPalette, floatingAnnotationPosition, flushDeferredReaderUpdates])
+
+  useEffect(() => {
+    const style = document.createElement('style')
+    style.dataset.zhijiPaperAnnotationColors = 'true'
+    style.textContent = paperAnnotationColors.map((color) => `
+      ::highlight(${paperAnnotationHighlightName(color.id)}) {
+        background-color: color-mix(in srgb, ${color.color} 46%, transparent);
+      }
+      ::highlight(${paperAnnotationUnderlineName(color.id)}) {
+        text-decoration: underline 2px ${color.color};
+        text-underline-offset: 3px;
+      }
+    `).join('\n')
+    document.head.appendChild(style)
+    return () => style.remove()
+  }, [])
+
   useLayoutEffect(() => {
-    restoreLockedReaderSelection()
+    restoreLockedReaderSelection(
+      readerSelectionGenerationRef.current,
+      readerSelectionSnapshotRef.current
+    )
   })
 
   useLayoutEffect(() => {
     const root = readerRef.current
-    const registry = (globalThis.CSS as unknown as { highlights?: HighlightRegistryLike } | undefined)?.highlights
-    const HighlightClass = (window as unknown as { Highlight?: HighlightConstructorLike }).Highlight
-    const names: Record<PaperAnnotationKind, string> = {
-      'highlight-yellow': 'zhiji-paper-yellow',
-      'highlight-green': 'zhiji-paper-green',
-      'underline-red': 'zhiji-paper-red-underline',
-      bold: 'zhiji-paper-bold',
-      note: 'zhiji-paper-note'
+    if (!root || viewMode !== 'chinese') {
+      clearPaperAnnotationHighlights()
+      return
     }
-    const allNames = Object.values(names)
-    allNames.forEach((name) => registry?.delete(name))
-    if (!root || viewMode !== 'chinese' || !registry || !HighlightClass) return
-    const grouped = new Map<PaperAnnotationKind, Range[]>()
-    for (const annotation of paperAnnotations) {
-      const range = restoreReaderRange(root, annotation.snapshot)
-      if (!range) continue
-      grouped.set(annotation.kind, [...(grouped.get(annotation.kind) ?? []), range])
-    }
-    for (const [kind, ranges] of grouped) registry.set(names[kind], new HighlightClass(...ranges))
-    return () => allNames.forEach((name) => registry.delete(name))
+    syncPaperAnnotationHighlights(root, paperAnnotationsRef.current)
   }, [paperAnnotations, paperReading, viewMode])
+
+  useLayoutEffect(() => {
+    const root = readerRef.current
+    if (!root || viewMode !== 'chinese') return
+    let frame = 0
+    const resync = (): void => {
+      window.cancelAnimationFrame(frame)
+      frame = window.requestAnimationFrame(() => {
+        if (readerRef.current === root) syncPaperAnnotationHighlights(root, paperAnnotationsRef.current)
+      })
+    }
+    const observer = new MutationObserver(resync)
+    observer.observe(root, { childList: true, characterData: true, subtree: true })
+    return () => {
+      observer.disconnect()
+      window.cancelAnimationFrame(frame)
+      clearPaperAnnotationHighlights()
+    }
+  }, [source?.id, viewMode])
 
   useEffect(() => {
     let frame = 0
-    const preserveLockedSelection = (): void => {
-      if (!readerSelectionLockedRef.current || readerSelectionRestoringRef.current) return
+    const preserveCommittedSelection = (): void => {
+      if (!readerSelectionLockedRef.current) return
+      const generation = readerSelectionGenerationRef.current
+      const snapshot = readerSelectionSnapshotRef.current
       window.cancelAnimationFrame(frame)
-      frame = window.requestAnimationFrame(restoreLockedReaderSelection)
+      frame = window.requestAnimationFrame(() => restoreLockedReaderSelection(generation, snapshot))
     }
-    document.addEventListener('selectionchange', preserveLockedSelection)
+    document.addEventListener('selectionchange', preserveCommittedSelection)
     return () => {
       window.cancelAnimationFrame(frame)
-      document.removeEventListener('selectionchange', preserveLockedSelection)
+      document.removeEventListener('selectionchange', preserveCommittedSelection)
     }
   }, [restoreLockedReaderSelection])
 
   useEffect(() => {
     if (!source || source.status !== 'ready' || !source.content.trim()) return
     let disposed = false
+    let timer: number | undefined
     const loadAnalysis = async (): Promise<void> => {
       const result = await window.zhiji.getSourceKnowledgeDrafts(source.id)
       if (disposed) return
@@ -843,18 +1880,33 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
         const refreshed = await window.zhiji.getSource(source.id)
         if (!disposed && refreshed) receiveSourceDetail(refreshed)
       }
+      if (disposed) return
       if (result.status === 'idle' && analysisRequestedRef.current !== source.id) {
         analysisRequestedRef.current = source.id
-        void window.zhiji.refreshSourceKnowledgeDrafts({ sourceId: source.id, limit: 6 }).catch(() => undefined)
+        const updated = await window.zhiji.refreshSourceKnowledgeDrafts({ sourceId: source.id, limit: 6 })
+        if (!disposed) receiveSourceAnalysis(updated)
+        if (disposed) return
+        if (updated.status !== 'analyzing') {
+          if (updated.suggestedTitle && updated.suggestedTitle !== source.title) {
+            const refreshed = await window.zhiji.getSource(source.id)
+            if (!disposed && refreshed) receiveSourceDetail(refreshed)
+          }
+          return
+        }
+      } else if (result.status !== 'analyzing') {
+        return
       }
+      timer = window.setTimeout(poll, 1800)
     }
-    void loadAnalysis().catch(() => undefined)
-    const timer = window.setInterval(() => void loadAnalysis().catch(() => undefined), 1800)
+    const poll = (): void => {
+      void loadAnalysis().catch((error) => { if (!disposed) notify(errorMessage(error), 'error') })
+    }
+    poll()
     return () => {
       disposed = true
-      window.clearInterval(timer)
+      window.clearTimeout(timer)
     }
-  }, [source?.id, source?.status, source?.content, source?.title, receiveSourceAnalysis, receiveSourceDetail])
+  }, [source?.id, source?.status, source?.content, source?.title, receiveSourceAnalysis, receiveSourceDetail, notify])
 
   useEffect(() => {
     const webOriginalMode = source?.platform !== 'paper' && viewMode === 'original' && Boolean(source?.url)
@@ -912,7 +1964,6 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     const unsubscribe = window.zhiji.onChatEvent((event: ChatEvent) => {
       if (!streamingId || event.conversationId !== streamingId) return
       if (event.type === 'chunk' && event.content) {
-        streamingAnswerRef.current += event.content
         setMessages((current) =>
           current.map((message) =>
             message.id === event.conversationId
@@ -922,18 +1973,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
         )
       }
       if (event.type === 'done') {
-        const interaction = pendingInteractionRef.current
-        const answer = streamingAnswerRef.current
         setStreamingId(null)
-        pendingInteractionRef.current = null
-        streamingAnswerRef.current = ''
-        if (source && interaction && answer.trim()) {
-          void window.zhiji.refreshSourceKnowledgeDrafts({
-            sourceId: source.id,
-            limit: 6,
-            interaction: { ...interaction, answer }
-          }).catch(() => undefined)
-        }
       }
       if (event.type === 'error') {
         setStreamingId(null)
@@ -947,7 +1987,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
       }
     })
     return unsubscribe
-  }, [source, streamingId])
+  }, [streamingId])
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ block: 'end', behavior: 'smooth' })
@@ -975,31 +2015,107 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     if (!source || !paperReading) return []
     const pageTexts = paperPageTexts(source.content)
     const terms = source.relatedCards.map((card) => ({ id: card.id, title: card.title, aliases: card.aliases }))
-    return paperReading.pages.map((page) => {
+    const highlightedCardIds = new Set<string>()
+    // Reference entries are removed geometrically during layout extraction.
+    // Do not discard an entire page here: a page may contain tables and the
+    // conclusion above “References”, and appendices can resume after the
+    // reference section on later pages.
+    const pages = paperReading.pages.filter((page) =>
+      paperReading.blocks.some((block) => block.pageNumber === page.pageNumber) ||
+      Boolean(page.headings?.length) ||
+      Boolean(page.visuals?.length)
+    ).map((page) => {
       const pageText = pageTexts.get(page.pageNumber) ?? ''
       const normalizedPage = normalizePaperSearchText(pageText)
       const blocks = paperReading.blocks.filter((block) => block.pageNumber === page.pageNumber)
-      const items: StructuredPaperItem[] = []
-      pageText.split(/\n+/).map((line) => line.trim()).filter(paperHeading).forEach((heading, index) => {
-        const order = normalizedPage.indexOf(normalizePaperSearchText(heading))
-        items.push({ kind: 'heading', key: `heading-${page.pageNumber}-${index}`, heading, order: order >= 0 ? order : index })
-      })
+      const blockOrders = paperBlockDocumentOrders(blocks, pageText)
       for (const block of blocks) {
-        const needle = normalizePaperSearchText(block.english).slice(0, 64)
-        const found = needle ? normalizedPage.indexOf(needle) : -1
+        if (Number.isFinite(block.sourceOrder)) blockOrders.set(block.index, block.sourceOrder as number)
+      }
+      // PDF prose can begin with a visual reference (for example,
+      // "Fig. 3. Notably ..."). Older imports classified those sentences as
+      // captions. Keep only the first genuine caption for each numbered visual
+      // and let duplicate references remain readable body paragraphs.
+      const captionBlocks = uniquePaperCaptionBlocks(blocks)
+      const labels = [...captionBlocks.map((block) => block.english), ...paperVisualLabels(pageText)]
+        .filter((label, index, all) => {
+          const identity = paperVisualIdentity(label)
+          return identity
+            ? all.findIndex((candidate) => paperVisualIdentity(candidate) === identity) === index
+            : all.findIndex((candidate) => normalizePaperSearchText(candidate) === normalizePaperSearchText(label)) === index
+        })
+      const visuals: PaperVisualSlice[] = page.visuals?.length
+        ? page.visuals.map((visual) => ({ ...visual }))
+        : inferPaperVisualSlices(page, blocks, labels)
+      const captions = visuals.map((visual) => {
+        if (visual.hideCaption) return undefined
+        const identity = paperVisualIdentity(visual.label)
+        return identity ? captionBlocks.find((block) => paperVisualIdentity(block.english) === identity) : undefined
+      })
+      const captionBlockIndexes = new Set(captions.map((block) => block?.index))
+      const items: StructuredPaperItem[] = []
+      if (page.headings?.length) {
+        const titleHeadingIndexes = paperTitleHeadingIndexes(page.pageNumber, page.headings, paperReading.title)
+        page.headings.forEach((heading, index) => {
+          // The document header already owns the paper title. PDF extraction
+          // commonly finds the same title again on page 1; rendering it twice
+          // creates a false hierarchy and can separate Abstract from its body.
+          if (titleHeadingIndexes.has(index) || !shouldRenderPaperPageHeading(page.pageNumber, heading.text, paperReading.title)) return
+          if (visuals.some((visual) => visual.embeddedText && paperBlockCoveredByVisual(heading, visual))) return
+          items.push({
+            kind: 'heading',
+            key: `heading-${page.pageNumber}-${index}`,
+            heading: heading.text,
+            headingLevel: heading.level,
+            order: Number.isFinite(heading.sourceOrder) ? heading.sourceOrder : index
+          })
+        })
+      } else if (!page.headings || !visuals.some((visual) => visual.embeddedText)) {
+        // A geometry-aware pass can legitimately find zero headings. Re-reading
+        // flattened table cells as plain text promotes labels like "Method".
+        pageText.split(/\n+/).map((line) => line.trim()).forEach((line, index) => {
+          const heading = paperHeadingInfo(line)
+          if (!heading || !shouldRenderPaperPageHeading(page.pageNumber, heading.text, paperReading.title)) return
+          const order = normalizedPage.indexOf(normalizePaperSearchText(line))
+          items.push({
+            kind: 'heading',
+            key: `heading-${page.pageNumber}-${index}`,
+            heading: heading.text,
+            headingLevel: heading.level,
+            order: order >= 0 ? order : index
+          })
+        })
+      }
+      for (const block of blocks) {
+        if (
+          captionBlockIndexes.has(block.index) ||
+          visuals.some((visual) => (visual.embeddedText || (visual.kind === 'table' && paperBlockLooksLikeTable(block))) &&
+            paperBlockCoveredByVisual(block, visual))
+        ) continue
         const translated = block.chinese
-          ? highlightKnowledgeTerms(`<p>${paperTranslationHtml(block.chinese)}</p>`, terms)
+          ? block.kind === 'equation'
+            ? paperEquationHtml(block.chinese)
+            : `<p>${paperTranslationHtml(block.chinese)}</p>`
           : ''
         items.push({
           kind: 'paragraph',
           key: `paragraph-${block.index}`,
-          order: found >= 0 ? found : 10_000 + block.index,
+          order: blockOrders.get(block.index) ?? block.index,
           block: { ...block, chineseHtml: translated }
         })
       }
-      const labels = paperVisualLabels(pageText)
-      inferPaperVisualSlices(page, blocks, labels).forEach((visual, index) => {
-        const found = normalizedPage.indexOf(normalizePaperSearchText(visual.label).slice(0, 64))
+      visuals.forEach((visual, index) => {
+        const captionBlock = captions[index]
+        if (captionBlock?.chinese) {
+          visual.captionHtml = paperTranslationHtml(captionBlock.chinese)
+        } else if (captionBlock) {
+          visual.label = captionBlock.english
+        }
+        const found = Number.isFinite(visual.sourceOrder)
+          ? visual.sourceOrder as number
+          : captionBlock
+            ? blockOrders.get(captionBlock.index) ?? -1
+            : normalizedPage.indexOf(normalizePaperSearchText(visual.label).slice(0, 64))
         items.push({
           kind: 'visual',
           key: `visual-${page.pageNumber}-${index}`,
@@ -1007,8 +2123,67 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
           visual
         })
       })
-      return { page, items: items.sort((left, right) => left.order - right.order) }
+      const sortedItems = items.sort((left, right) => left.order - right.order)
+      const mergedItems: StructuredPaperItem[] = []
+      for (const item of sortedItems) {
+        const previous = mergedItems.at(-1)
+        if (
+          previous?.kind === 'paragraph' && previous.block?.chinese &&
+          item.kind === 'paragraph' && item.block?.chinese &&
+          paperBlocksContinueSentence(previous.block, item.block)
+        ) {
+          const left = previous.block.chinese.trimEnd()
+          const right = item.block.chinese.trimStart()
+          const separator = /[\p{Script=Han}。！？；：，、]$/u.test(left) && /^[A-Za-z]/u.test(right) ? ' ' : ''
+          const combinedChinese = `${left}${separator}${right}`
+          previous.block = {
+            ...previous.block,
+            english: `${previous.block.english.trimEnd()} ${item.block.english.trimStart()}`,
+            chinese: combinedChinese,
+            chineseHtml: `<p>${paperTranslationHtml(combinedChinese)}</p>`,
+            height: previous.block.height + item.block.height
+          }
+          continue
+        }
+        mergedItems.push(item)
+      }
+      for (const item of mergedItems) {
+        if (item.kind === 'paragraph' && item.block?.chineseHtml) {
+          const runInHeading = paperRunInHeading(item.block.english)
+          if (runInHeading && item.block.chinese) {
+            const translatedBody = stripTranslatedRunInHeading(item.block.chinese)
+            const headingLabel = paperRunInHeadingLabel(runInHeading, item.block.chinese)
+            item.block.runInHeading = headingLabel
+            item.block.chineseHtml = `<p><strong class="paper-run-in-heading">${escapePaperText(headingLabel)}</strong> ${paperTranslationHtml(translatedBody)}</p>`
+          }
+          item.block.chineseHtml = highlightKnowledgeTerms(item.block.chineseHtml, terms, highlightedCardIds)
+        } else if (item.kind === 'visual' && item.visual?.captionHtml) {
+          item.visual.captionHtml = highlightKnowledgeTerms(item.visual.captionHtml, terms, highlightedCardIds)
+        }
+      }
+      let previousBlock: PaperReadingBlock | null = null
+      for (const item of mergedItems) {
+        if (item.kind !== 'paragraph' || !item.block) {
+          previousBlock = null
+          continue
+        }
+        item.continuation = Boolean(previousBlock && paperBlocksContinueSentence(previousBlock, item.block))
+        item.equationContinuation = Boolean(previousBlock && previousBlock.kind === 'equation' && item.block.kind === 'equation')
+        item.gapBefore = item.continuation || item.equationContinuation
+          ? 0
+          : paperBlockGapBefore(previousBlock, item.block, page.width)
+        previousBlock = item.block
+      }
+      return { page, items: mergedItems }
     })
+    for (let index = 1; index < pages.length; index += 1) {
+      const previous = [...pages[index - 1].items].reverse().find((item) => item.kind === 'paragraph' && item.block)?.block
+      const current = pages[index].items.find((item) => item.kind === 'paragraph' && item.block)
+      if (!previous || !current?.block || !paperBlocksContinueSentence(previous, current.block)) continue
+      current.continuation = true
+      current.gapBefore = 0
+    }
+    return pages
   }, [paperReading, source])
 
   useEffect(() => {
@@ -1058,6 +2233,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     try {
       const reading = await window.zhiji.retryPaperTranslation(source.id)
       receivePaperReading(reading)
+      setTranslationAttempt((attempt) => attempt + 1)
       notify('已继续后台翻译，会从未完成的段落接着处理', 'success')
     } catch (error) {
       notify(errorMessage(error), 'error')
@@ -1094,7 +2270,12 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     window.localStorage.setItem(paperAnnotationStorageKey(source.id), JSON.stringify(next))
   }
 
-  const currentPaperAnnotationSelection = (): { snapshot: ReaderSelectionSnapshot; quote: string; blockIndex: number | null } | null => {
+  const currentPaperAnnotationSelection = (): {
+    snapshot: ReaderSelectionSnapshot
+    quote: string
+    blockIndex: number | null
+    blockSnapshot: ReaderSelectionSnapshot | null
+  } | null => {
     const root = readerRef.current
     const snapshot = readerSelectionSnapshotRef.current
     const quote = readerSelectionRef.current || selectedTextInside(root)
@@ -1108,10 +2289,14 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
       : range?.startContainer.parentElement
     const block = startElement?.closest<HTMLElement>('[data-block-index]')
     const parsedBlockIndex = block?.dataset.blockIndex ? Number(block.dataset.blockIndex) : null
+    const blockSnapshot = block && range && block.contains(range.endContainer)
+      ? snapshotReaderRange(block, range)
+      : null
     return {
       snapshot,
       quote,
-      blockIndex: parsedBlockIndex !== null && Number.isFinite(parsedBlockIndex) ? parsedBlockIndex : null
+      blockIndex: parsedBlockIndex !== null && Number.isFinite(parsedBlockIndex) ? parsedBlockIndex : null,
+      blockSnapshot
     }
   }
 
@@ -1119,19 +2304,24 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     readerSelectionRef.current = ''
     readerSelectionLockedRef.current = false
     readerSelectionSnapshotRef.current = null
+    readerSelectionGenerationRef.current += 1
+    setFloatingAnnotationPosition(null)
+    setAnnotationPalette(null)
     window.getSelection()?.removeAllRanges()
     flushDeferredReaderUpdates()
   }
 
-  const addPaperAnnotation = (kind: PaperAnnotationKind, note: string | null = null): void => {
+  const addPaperAnnotation = (kind: PaperAnnotationKind, note: string | null = null, colorId?: string): void => {
     const selection = currentPaperAnnotationSelection()
     if (!selection) return
     const annotation: PaperAnnotation = {
       id: crypto.randomUUID(),
       kind,
+      ...(colorId ? { colorId } : {}),
       quote: selection.quote,
       snapshot: selection.snapshot,
       blockIndex: selection.blockIndex,
+      blockSnapshot: selection.blockSnapshot,
       note: note?.trim() || null,
       createdAt: new Date().toISOString()
     }
@@ -1140,6 +2330,12 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     setAnnotationNote('')
     finishPaperAnnotation()
     notify(kind === 'note' ? '批注已保存到本地' : '标注已保存到本地', 'success')
+  }
+
+  const choosePaperAnnotationColor = (tool: 'highlight' | 'underline', color: string): void => {
+    if (tool === 'highlight') setHighlightColor(color)
+    else setUnderlineColor(color)
+    addPaperAnnotation(tool === 'highlight' ? 'highlight-yellow' : 'underline-red', null, color)
   }
 
   const clearPaperAnnotationsInSelection = (): void => {
@@ -1163,6 +2359,11 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     readerSelectionRef.current = ''
     readerSelectionLockedRef.current = false
     readerSelectionSnapshotRef.current = null
+    readerSelectionGenerationRef.current += 1
+    setFloatingAnnotationPosition(null)
+    setAnnotationPalette(null)
+    setAnnotationNoteOpen(false)
+    setAnnotationNote('')
     readerSelectionGestureRef.current = true
     readerSelectionStartRef.current = textBoundaryAtPoint(event.clientX, event.clientY, readerRef.current)
   }
@@ -1170,6 +2371,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
   const settleReaderSelection = (text: string, range: Range | null = null): void => {
     readerSelectionGestureRef.current = false
     readerSelectionStartRef.current = null
+    readerSelectionGenerationRef.current += 1
     if (text) {
       readerSelectionRef.current = text.slice(0, 12000)
       const root = readerRef.current
@@ -1181,6 +2383,24 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     readerSelectionSnapshotRef.current = null
     readerSelectionLockedRef.current = false
     flushDeferredReaderUpdates()
+  }
+
+  const showFloatingAnnotationToolbar = (clientX: number, clientY: number): void => {
+    const reader = readerRef.current?.getBoundingClientRect()
+    const stage = sourceStageRef.current?.getBoundingClientRect()
+    const boundaryLeft = Math.max(12, reader?.left ?? stage?.left ?? 12)
+    const boundaryRight = Math.min(window.innerWidth - 12, reader?.right ?? stage?.right ?? window.innerWidth - 12)
+    const availableWidth = Math.max(220, boundaryRight - boundaryLeft)
+    const paletteWidth = Math.min(322, Math.max(220, availableWidth - 24))
+    const horizontalInset = Math.min(paletteWidth / 2 + 12, availableWidth / 2)
+    const left = Math.min(boundaryRight - horizontalInset, Math.max(boundaryLeft + horizontalInset, clientX))
+    const placement = clientY > window.innerHeight * 0.56 ? 'above' : 'below'
+    setFloatingAnnotationPosition({
+      left,
+      top: Math.min(window.innerHeight - 44, Math.max(44, clientY)),
+      placement,
+      paletteWidth
+    })
   }
 
   const finishReaderSelection = (event: ReactPointerEvent<HTMLDivElement>): void => {
@@ -1196,30 +2416,37 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     }
     const selection = window.getSelection()
     const activeRange = coordinateRange ?? (selection?.rangeCount ? selection.getRangeAt(0) : null)
-    settleReaderSelection(coordinateText || selectedTextInside(readerRef.current), activeRange)
+    const text = coordinateText || selectedTextInside(readerRef.current)
+    settleReaderSelection(text, activeRange)
+    if (text) showFloatingAnnotationToolbar(event.clientX, event.clientY)
   }
 
   const beginKeyboardSelection = (): void => {
     readerSelectionRef.current = ''
     readerSelectionLockedRef.current = false
     readerSelectionSnapshotRef.current = null
+    readerSelectionGenerationRef.current += 1
     readerSelectionGestureRef.current = true
   }
 
   const finishKeyboardSelection = (): void => {
     const selection = window.getSelection()
-    settleReaderSelection(
-      selectedTextInside(readerRef.current),
-      selection?.rangeCount ? selection.getRangeAt(0) : null
-    )
+    const range = selection?.rangeCount ? selection.getRangeAt(0) : null
+    const text = selectedTextInside(readerRef.current)
+    settleReaderSelection(text, range)
+    const rects = range ? Array.from(range.getClientRects()) : []
+    const endRect = rects.at(-1)
+    if (text && endRect) showFloatingAnnotationToolbar(endRect.right, endRect.bottom)
   }
 
   const cancelReaderSelection = (): void => {
     const selection = window.getSelection()
-    settleReaderSelection(
-      selectedTextInside(readerRef.current),
-      selection?.rangeCount ? selection.getRangeAt(0) : null
-    )
+    const range = selection?.rangeCount ? selection.getRangeAt(0) : null
+    const text = selectedTextInside(readerRef.current)
+    settleReaderSelection(text, range)
+    const rects = range ? Array.from(range.getClientRects()) : []
+    const endRect = rects.at(-1)
+    if (text && endRect) showFloatingAnnotationToolbar(endRect.right, endRect.bottom)
   }
 
   const captureSelection = async (): Promise<string> => {
@@ -1232,17 +2459,19 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     readerSelectionRef.current = ''
     readerSelectionLockedRef.current = false
     readerSelectionSnapshotRef.current = null
+    readerSelectionGenerationRef.current += 1
+    setFloatingAnnotationPosition(null)
+    setAnnotationPalette(null)
     flushDeferredReaderUpdates()
     setSelectedText(text.slice(0, 12000))
     if (!text) notify('先在正文里选中一段文字', 'neutral')
-    else notify('已引用正文，可直接发送给 AI 解释', 'success')
     return text
   }
 
   const sendQuestion = async (): Promise<void> => {
     const typedQuestion = question.trim()
     const quotedText = selectedText.trim()
-    if (!source || (!typedQuestion && !quotedText) || streamingId) return
+    if (!source || (!typedQuestion && !quotedText) || streamingId || speechInputState !== 'idle') return
     const effectiveQuestion = typedQuestion || implicitSelectionQuestion
     const conversationId = crypto.randomUUID()
     const createdAt = new Date().toISOString()
@@ -1261,14 +2490,19 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     }
     setMessages((current) => [...current, userMessage, assistantMessage])
     setStreamingId(conversationId)
-    streamingAnswerRef.current = ''
     const request = {
       conversationId,
       sourceId: source.id,
       question: effectiveQuestion,
-      selectedText: quotedText || null
+      selectedText: quotedText || null,
+      history: messages
+        .filter((message) => message.content.trim())
+        .map((message) => ({
+          role: message.role,
+          content: message.content,
+          quotedText: message.quotedText ?? null
+        }))
     }
-    pendingInteractionRef.current = { question: request.question, selectedText: request.selectedText }
     setQuestion('')
     setSelectedText('')
     await window.zhiji.sendChat(request)
@@ -1278,8 +2512,6 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     if (!streamingId) return
     await window.zhiji.cancelChat(streamingId)
     setStreamingId(null)
-    streamingAnswerRef.current = ''
-    pendingInteractionRef.current = null
   }
 
   const rememberAssistantSelection = (messageId: string, element: HTMLElement): void => {
@@ -1304,22 +2536,15 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
         selectedText: questionMessage?.quotedText ?? null,
         limit: 4
       })
-      const candidates = await Promise.all(drafts.map(async (entry): Promise<CompletionCandidate> => {
-        let nextDraft = entry
-        if (entry.suggestedExistingCardId) {
-          const existing = await window.zhiji.getCard(entry.suggestedExistingCardId)
-          if (existing && !entry.body.includes(existing.body)) {
-            nextDraft = { ...entry, body: mergeKnowledgeMarkdown(existing.body, entry.body) }
-          }
-        }
+      const candidates = drafts.map((entry): CompletionCandidate => {
         return {
           id: `explanation-${crypto.randomUUID()}`,
-          draft: nextDraft,
-          decision: nextDraft.suggestedExistingCardId ? 'supplement' : 'create',
-          selected: true,
+          draft: entry,
+          decision: entry.suggestedExistingCardId ? 'supplement' : 'create',
+          selected: false,
           expanded: drafts.length === 1
         }
-      }))
+      })
       if (!candidates.length) {
         notify('这段讲解里没有识别到可独立保存的知识点', 'neutral')
         return
@@ -1339,14 +2564,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     if (!selected.length || selected.some((candidate) => !draftReady(candidate.draft))) return
     setExplanationSaving(true)
     try {
-      const saved: KnowledgeCard[] = []
-      for (const candidate of selected) {
-        saved.push(await window.zhiji.saveCardDraft({
-          decision: candidate.decision,
-          cardId: candidate.decision === 'supplement' ? candidate.draft.suggestedExistingCardId ?? undefined : undefined,
-          draft: sanitizeDraft(candidate.draft, libraryCards)
-        }))
-      }
+      const saved = await window.zhiji.confirmCards({ sourceId, changes: selected.map(candidate => cardChange(candidate, libraryCards)) })
       setSessionCards((current) => {
         const savedIds = new Set(saved.map((card) => card.id))
         return [...saved, ...current.filter((card) => !savedIds.has(card.id))]
@@ -1382,24 +2600,17 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
         throw new Error(result.error || '暂时无法整理知识点')
       }
       const sessionIds = new Set(sessionCards.map((card) => card.id))
-      const candidates = await Promise.all(result.drafts
+      const candidates = result.drafts
         .filter((entry) => !entry.suggestedExistingCardId || !sessionIds.has(entry.suggestedExistingCardId))
-        .map(async (entry, index): Promise<CompletionCandidate> => {
-          let nextDraft = entry
-          if (entry.suggestedExistingCardId) {
-            const existing = await window.zhiji.getCard(entry.suggestedExistingCardId)
-            if (existing && !entry.body.includes(existing.body)) {
-              nextDraft = { ...entry, body: mergeKnowledgeMarkdown(existing.body, entry.body) }
-            }
-          }
+        .map((entry, index): CompletionCandidate => {
           return {
             id: `${source.id}-${index}-${crypto.randomUUID()}`,
-            draft: nextDraft,
-            decision: nextDraft.suggestedExistingCardId ? 'supplement' : 'create',
+            draft: entry,
+            decision: entry.suggestedExistingCardId ? 'supplement' : 'create',
             selected: true,
             expanded: false
           }
-        }))
+        })
       setCompletionCandidates(candidates)
       setSourceAnalysis(result)
     } catch (error) {
@@ -1419,20 +2630,13 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
   }
 
   const completeLearning = async (includeSelected = true): Promise<void> => {
-    if (!source) return
+    if (!source || completing) return
     setCompleting(true)
     try {
-      const savedCardIds = includeSelected ? [...completionIds] : []
-      for (const candidate of includeSelected ? completionCandidates.filter((entry) => entry.selected) : []) {
-        const card = await window.zhiji.saveCardDraft({
-          decision: candidate.decision,
-          cardId: candidate.decision === 'supplement' ? candidate.draft.suggestedExistingCardId ?? undefined : undefined,
-          draft: sanitizeDraft(candidate.draft, libraryCards)
-        })
-        savedCardIds.push(card.id)
-      }
-      const uniqueCardIds = [...new Set(savedCardIds)]
-      await window.zhiji.completeLearning({ sourceId: source.id, cardIds: uniqueCardIds })
+      const completeWith = includeSelected ? [...completionIds] : []
+      const changes = includeSelected ? completionCandidates.filter(entry => entry.selected).map(entry => cardChange(entry, libraryCards)) : []
+      const saved = await window.zhiji.confirmCards({ sourceId: source.id, changes, completeWith })
+      const uniqueCardIds = [...new Set([...completeWith, ...saved.map(card => card.id)])]
       setCompletionOpen(false)
       setSessionCards([])
       setCompletionCandidates([])
@@ -1484,7 +2688,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
         ) : (
           <>
             <div className="context-pane-header">
-              <button className="icon-button" onClick={onBack} title="回到首页"><ArrowLeft size={17} /></button>
+              <button className="icon-button" onClick={onBack} aria-label="回到首页" title="回到首页"><ArrowLeft size={17} /></button>
               <div>
                 <small>本篇关联</small>
                 <strong>{source.relatedCards.length} 个旧知识</strong>
@@ -1524,7 +2728,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
               <Sparkles size={17} />
               {sourceAnalysis?.status === 'analyzing'
                 ? 'AI 正在整理…'
-                : sourceAnalysis?.status === 'ready'
+                : sourceAnalysis?.status === 'ready' && sourceAnalysis.drafts.length
                   ? `查看 ${sourceAnalysis.drafts.length} 个候选`
                   : '整理并完成'}
             </button>
@@ -1536,9 +2740,9 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
         <header className="source-toolbar">
           {source.platform === 'paper' ? <div /> : (
             <div className="browser-controls">
-              <button className="icon-button" disabled={!browserState.canGoBack || !browserModeVisible} onClick={() => void window.zhiji.browserBack().then(setBrowserState)}><ChevronLeft size={17} /></button>
-              <button className="icon-button" disabled={!browserState.canGoForward || !browserModeVisible} onClick={() => void window.zhiji.browserForward().then(setBrowserState)}><ChevronRight size={17} /></button>
-              <button className="icon-button" disabled={!browserModeVisible} onClick={() => void window.zhiji.browserReload().then(setBrowserState)}><RefreshCw className={browserState.loading ? 'spin' : ''} size={15} /></button>
+              <button className="icon-button" aria-label="后退" title="后退" disabled={!browserState.canGoBack || !browserModeVisible} onClick={() => void window.zhiji.browserBack().then(setBrowserState)}><ChevronLeft size={17} /></button>
+              <button className="icon-button" aria-label="前进" title="前进" disabled={!browserState.canGoForward || !browserModeVisible} onClick={() => void window.zhiji.browserForward().then(setBrowserState)}><ChevronRight size={17} /></button>
+              <button className="icon-button" aria-label="刷新原网页" title="刷新原网页" disabled={!browserModeVisible} onClick={() => void window.zhiji.browserReload().then(setBrowserState)}><RefreshCw className={browserState.loading ? 'spin' : ''} size={15} /></button>
             </div>
           )}
           <div className="source-view-switch">
@@ -1603,7 +2807,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
                         aria-label={`论文第 ${page.pageNumber} 页`}
                       >
                         <img
-                          src={`zhiji-asset://source/${source.id}/${page.imageAsset.split('/').map(encodeURIComponent).join('/')}`}
+                          src={`zhiji-asset://source/${source.id}/${page.imageAsset.split('/').map(encodeURIComponent).join('/')}?v=${paperReading.layoutVersion ?? 1}`}
                           alt=""
                         />
                         {(originalPaperBlocksByPage.get(page.pageNumber) ?? []).map((block) => (
@@ -1642,36 +2846,158 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
                       <h1>{paperReading.title}</h1>
                       <span>{paperReading.authors.join(' · ')}</span>
                     </header>
-                    <div className="paper-annotation-toolbar" data-selection-action data-reader-exclude>
-                      <span className="paper-annotation-label"><Highlighter size={14} /> 标注</span>
-                      <div className="paper-annotation-actions">
-                        <button type="button" className="annotation-yellow" title="黄色高亮" aria-label="黄色高亮选中文字" onClick={() => addPaperAnnotation('highlight-yellow')}><span />黄</button>
-                        <button type="button" className="annotation-green" title="绿色高亮" aria-label="绿色高亮选中文字" onClick={() => addPaperAnnotation('highlight-green')}><span />绿</button>
-                        <button type="button" className="annotation-red" title="红色下划线" aria-label="给选中文字加红色下划线" onClick={() => addPaperAnnotation('underline-red')}><Underline size={13} />红线</button>
-                        <button type="button" title="加粗" aria-label="加粗选中文字" onClick={() => addPaperAnnotation('bold')}><Bold size={13} />加粗</button>
-                        <button type="button" className={annotationNoteOpen ? 'is-active' : ''} title="添加文字批注" aria-label="给选中文字添加批注" onClick={() => setAnnotationNoteOpen((current) => !current)}><MessageSquareText size={13} />批注</button>
-                        <button type="button" title="清除选中范围的标注" aria-label="清除选中范围的标注" onClick={clearPaperAnnotationsInSelection}><Eraser size={13} />清除</button>
-                      </div>
-                      {annotationNoteOpen ? (
-                        <div className="paper-annotation-note-editor">
-                          <input
-                            autoFocus
-                            value={annotationNote}
-                            onChange={(event) => setAnnotationNote(event.target.value)}
-                            onKeyDown={(event) => {
-                              if (event.key === 'Enter' && annotationNote.trim()) addPaperAnnotation('note', annotationNote)
-                              if (event.key === 'Escape') {
-                                setAnnotationNoteOpen(false)
-                                setAnnotationNote('')
-                              }
-                            }}
-                            placeholder="写下你的理解…"
-                            aria-label="批注文字"
-                          />
-                          <button type="button" className="button ghost compact" onClick={() => addPaperAnnotation('note', annotationNote)} disabled={!annotationNote.trim()}>保存批注</button>
+                    {createPortal(floatingAnnotationPosition ? (
+                      <div
+                        className={`paper-floating-annotation-toolbar is-${floatingAnnotationPosition.placement}`}
+                        style={{
+                          left: floatingAnnotationPosition.left,
+                          top: floatingAnnotationPosition.top,
+                          '--annotation-palette-width': `${floatingAnnotationPosition.paletteWidth}px`
+                        } as CSSProperties}
+                        role="toolbar"
+                        aria-label="选中文字标注工具"
+                        data-selection-action
+                        data-reader-exclude
+                      >
+                        <div className="paper-annotation-actions">
+                          <div className="annotation-tool-split">
+                            <button
+                              type="button"
+                              className="annotation-tool-main"
+                              title={`${paperAnnotationColor(highlightColor).label}涂鸦笔`}
+                              aria-label={`${paperAnnotationColor(highlightColor).label}高亮选中文字`}
+                              onClick={() => addPaperAnnotation('highlight-yellow', null, highlightColor)}
+                            >
+                              <Highlighter size={15} />
+                              <span className="annotation-current-color" style={{ '--annotation-color': paperAnnotationColor(highlightColor).color } as CSSProperties} />
+                            </button>
+                            <button
+                              type="button"
+                              className="annotation-palette-trigger"
+                              title="选择涂鸦颜色"
+                              aria-label="选择涂鸦颜色"
+                              aria-expanded={annotationPalette === 'highlight'}
+                              onClick={() => setAnnotationPalette((current) => current === 'highlight' ? null : 'highlight')}
+                            ><ChevronDown size={12} /></button>
+                            {annotationPalette === 'highlight' ? (
+                              <div className="annotation-color-palette" role="menu" aria-label="涂鸦颜色">
+                                <strong>主题颜色</strong>
+                                <div className="annotation-theme-colors">
+                                  {paperThemeAnnotationColors.map((color) => (
+                                    <button
+                                      key={color.id}
+                                      type="button"
+                                      role="menuitemradio"
+                                      aria-checked={highlightColor === color.id}
+                                      aria-label={`${color.label}涂鸦笔`}
+                                      title={color.label}
+                                      className="annotation-color-option"
+                                      style={{ '--annotation-color': color.color } as CSSProperties}
+                                      onClick={() => choosePaperAnnotationColor('highlight', color.id)}
+                                    ><span />{highlightColor === color.id ? <Check size={11} /> : null}</button>
+                                  ))}
+                                </div>
+                                <strong>标准颜色</strong>
+                                <div className="annotation-standard-colors">
+                                  {paperStandardAnnotationColors.map((color) => (
+                                    <button
+                                      key={color.id}
+                                      type="button"
+                                      role="menuitemradio"
+                                      aria-checked={highlightColor === color.id}
+                                      aria-label={`${color.label}涂鸦笔`}
+                                      title={color.label}
+                                      className="annotation-color-option"
+                                      style={{ '--annotation-color': color.color } as CSSProperties}
+                                      onClick={() => choosePaperAnnotationColor('highlight', color.id)}
+                                    ><span />{highlightColor === color.id ? <Check size={11} /> : null}</button>
+                                  ))}
+                                </div>
+                              </div>
+                            ) : null}
+                          </div>
+                          <div className="annotation-tool-split">
+                            <button
+                              type="button"
+                              className="annotation-tool-main"
+                              title={`${paperAnnotationColor(underlineColor).label}下划线`}
+                              aria-label={`给选中文字加${paperAnnotationColor(underlineColor).label}下划线`}
+                              onClick={() => addPaperAnnotation('underline-red', null, underlineColor)}
+                            >
+                              <Underline size={15} />
+                              <span className="annotation-current-line" style={{ '--annotation-color': paperAnnotationColor(underlineColor).color } as CSSProperties} />
+                            </button>
+                            <button
+                              type="button"
+                              className="annotation-palette-trigger"
+                              title="选择下划线颜色"
+                              aria-label="选择下划线颜色"
+                              aria-expanded={annotationPalette === 'underline'}
+                              onClick={() => setAnnotationPalette((current) => current === 'underline' ? null : 'underline')}
+                            ><ChevronDown size={12} /></button>
+                            {annotationPalette === 'underline' ? (
+                              <div className="annotation-color-palette" role="menu" aria-label="下划线颜色">
+                                <strong>主题颜色</strong>
+                                <div className="annotation-theme-colors">
+                                  {paperThemeAnnotationColors.map((color) => (
+                                    <button
+                                      key={color.id}
+                                      type="button"
+                                      role="menuitemradio"
+                                      aria-checked={underlineColor === color.id}
+                                      aria-label={`${color.label}下划线`}
+                                      title={color.label}
+                                      className="annotation-color-option is-line"
+                                      style={{ '--annotation-color': color.color } as CSSProperties}
+                                      onClick={() => choosePaperAnnotationColor('underline', color.id)}
+                                    ><span />{underlineColor === color.id ? <Check size={11} /> : null}</button>
+                                  ))}
+                                </div>
+                                <strong>标准颜色</strong>
+                                <div className="annotation-standard-colors">
+                                  {paperStandardAnnotationColors.map((color) => (
+                                    <button
+                                      key={color.id}
+                                      type="button"
+                                      role="menuitemradio"
+                                      aria-checked={underlineColor === color.id}
+                                      aria-label={`${color.label}下划线`}
+                                      title={color.label}
+                                      className="annotation-color-option is-line"
+                                      style={{ '--annotation-color': color.color } as CSSProperties}
+                                      onClick={() => choosePaperAnnotationColor('underline', color.id)}
+                                    ><span />{underlineColor === color.id ? <Check size={11} /> : null}</button>
+                                  ))}
+                                </div>
+                              </div>
+                            ) : null}
+                          </div>
+                          <button type="button" title="加粗" aria-label="加粗选中文字" onClick={() => addPaperAnnotation('bold')}><Bold size={15} /></button>
+                          <button type="button" className={annotationNoteOpen ? 'is-active' : ''} title="添加文字批注" aria-label="给选中文字添加批注" onClick={() => setAnnotationNoteOpen((current) => !current)}><MessageSquareText size={15} /></button>
+                          <button type="button" title="清除选中范围的标注" aria-label="清除选中范围的标注" onClick={clearPaperAnnotationsInSelection}><Eraser size={15} /></button>
                         </div>
-                      ) : null}
-                    </div>
+                        {annotationNoteOpen ? (
+                          <div className="paper-annotation-note-editor">
+                            <input
+                              autoFocus
+                              value={annotationNote}
+                              onChange={(event) => setAnnotationNote(event.target.value)}
+                              onKeyDown={(event) => {
+                                if (event.key === 'Enter' && annotationNote.trim()) addPaperAnnotation('note', annotationNote)
+                                if (event.key === 'Escape') {
+                                  event.stopPropagation()
+                                  setAnnotationNoteOpen(false)
+                                  setAnnotationNote('')
+                                }
+                              }}
+                              placeholder="写下你的理解…"
+                              aria-label="批注文字"
+                            />
+                            <button type="button" className="button ghost compact" onClick={() => addPaperAnnotation('note', annotationNote)} disabled={!annotationNote.trim()}>保存</button>
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : null, document.body)}
                     {paperReading.translationStatus !== 'ready' ? (
                       <div className={`paper-translation-banner structured ${paperReading.translationStatus}`}>
                         <span className="paper-translation-symbol"><Languages size={17} /></span>
@@ -1700,29 +3026,43 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
                         <section key={page.pageNumber} className="paper-structured-page" aria-label={`中文译文第 ${page.pageNumber} 页`}>
                           <span className="paper-structured-page-label">PAGE {page.pageNumber}</span>
                           {items.map((item) => {
-                            if (item.kind === 'heading' && item.heading) return <h2 key={item.key}>{item.heading}</h2>
+                            if (item.kind === 'heading' && item.heading) {
+                              return item.headingLevel === 3
+                                ? <h3 key={item.key}>{item.heading}</h3>
+                                : <h2 key={item.key}>{item.heading}</h2>
+                            }
                             if (item.kind === 'visual' && item.visual) {
-                              return <PaperVisualFigure key={item.key} sourceId={source.id} page={page} visual={item.visual} />
+                              return <PaperVisualFigure
+                                key={item.key}
+                                sourceId={source.id}
+                                page={page}
+                                visual={item.visual}
+                                layoutVersion={paperReading.layoutVersion ?? 1}
+                              />
                             }
                             const block = item.block
                             if (!block) return null
                             return (
                               <section
                                 key={item.key}
-                                className={`paper-translated-paragraph ${block.status}`}
+                                className={`paper-translated-paragraph ${block.kind} ${block.status}${block.runInHeading ? ' has-run-in-heading' : ''}${item.continuation ? ' sentence-continuation' : ''}${item.equationContinuation ? ' equation-continuation' : ''}`}
                                 data-page={block.pageNumber}
                                 data-block-index={block.index}
+                                style={{ '--paper-gap-before': `${item.gapBefore ?? 0}px` } as CSSProperties}
                               >
                                 {block.chineseHtml ? (
                                   <div dangerouslySetInnerHTML={{ __html: block.chineseHtml }} />
                                 ) : (
-                                  <div className="paper-translation-placeholder">
+                                  <>
+                                  <div className="paper-translation-placeholder" data-reader-exclude>
                                     {block.status === 'failed'
                                       ? `第 ${block.index + 1} 段暂未译出，请在上方继续翻译。`
                                       : block.status === 'translating'
                                         ? <><LoaderCircle className="spin" size={15} /> 正在翻译第 {block.index + 1} 段…</>
                                     : `第 ${block.index + 1} 段等待翻译…`}
                                   </div>
+                                  <p lang="en" style={{ overflowWrap: 'anywhere' }}>{block.english}</p>
+                                  </>
                                 )}
                                 {paperAnnotations.filter((annotation) => annotation.kind === 'note' && annotation.blockIndex === block.index).map((annotation) => (
                                   <aside key={annotation.id} className="paper-inline-note" data-selection-action data-reader-exclude>
@@ -1839,6 +3179,18 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
                     <span><strong>没有可靠的候选知识点</strong><small>你仍可以只记录“这篇我读过”，不会创建空知识卡。</small></span>
                   </div>
                 )}
+                {completionCandidates.length > 1 && (
+                  <div className="candidate-selection-bar">
+                    <span>已选 {completionCandidates.filter(item => item.selected).length} / {completionCandidates.length}</span>
+                    <button type="button" className="text-button" disabled={completing}
+                      onClick={() => setCompletionCandidates(items => {
+                        const selected = !items.every(item => item.selected)
+                        return items.map(item => ({ ...item, selected }))
+                      })}>
+                      {completionCandidates.every(item => item.selected) ? '取消全选' : '全选候选'}
+                    </button>
+                  </div>
+                )}
                 {completionCandidates.map((candidate) => (
                   <article key={candidate.id} className={`knowledge-candidate${candidate.selected ? ' is-selected' : ''}`}>
                     <div className="candidate-summary">
@@ -1855,7 +3207,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
                       >
                         <span>
                           <strong>{candidate.draft.title}</strong>
-                          <small>{candidate.decision === 'supplement' ? `补充已有卡「${candidate.draft.suggestedExistingCardTitle}」` : '新建知识卡'} · {Math.round(candidate.draft.confidence * 100)}% 可信</small>
+                          <small>{candidate.decision === 'supplement' ? `补充已有卡「${candidate.draft.suggestedExistingCardTitle}」` : '新建知识卡'} · {candidate.draft.anchor?.quote ? '查看原文摘录' : '无原文定位，请核对'}</small>
                         </span>
                         <ChevronRight className={candidate.expanded ? 'is-rotated' : ''} size={16} />
                       </button>
@@ -1868,7 +3220,10 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
                             <button className={candidate.decision === 'create' ? 'is-active' : ''} onClick={() => setCompletionCandidates((current) => current.map((entry) => entry.id === candidate.id ? { ...entry, decision: 'create' } : entry))}>另建新卡</button>
                           </div>
                         )}
-                        <label className="field"><span>知识点名称</span><input value={candidate.draft.title} onChange={(event) => setCompletionCandidates((current) => current.map((entry) => entry.id === candidate.id ? { ...entry, draft: { ...entry.draft, title: event.target.value } } : entry))} /></label>
+                        <CandidateMergeNotice candidate={candidate} onOpenCard={onOpenCard} />
+                        {candidate.draft.anchor?.quote && <blockquote><strong>原文摘录</strong>{candidate.draft.anchor.quote}</blockquote>}
+                        {candidate.draft.aliases.length > 0 && <small>检索别名：{candidate.draft.aliases.join('、')}</small>}
+                        <label className="field"><span>知识点名称</span><input value={candidate.draft.title} onChange={(event) => setCompletionCandidates((current) => current.map((entry) => entry.id === candidate.id ? renameCandidate(entry, event.target.value) : entry))} /></label>
                         <KnowledgeMarkdownEditor
                           compact
                           body={candidate.draft.body}
@@ -1945,13 +3300,10 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
             onClick={() => setAiPaneCollapsed(false)}
           >
             <PanelRightOpen size={17} />
-            <span>陪读 AI</span>
           </button>
         ) : (
           <>
-            <header className="ai-pane-header">
-              <span className="ai-avatar"><Sparkles size={17} /></span>
-              <div><strong>陪读 AI</strong><small>{source.platform === 'paper' ? '当前论文 + 你的第二大脑' : '当前文章 + 你的第二大脑'}</small></div>
+            <div className="ai-pane-toolbar">
               <button
                 type="button"
                 className="icon-button quiet pane-toggle-button"
@@ -1960,15 +3312,15 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
                 title="收起陪读 AI"
                 onClick={() => setAiPaneCollapsed(true)}
               ><PanelRightClose size={16} /></button>
-            </header>
+            </div>
 
         {explanationCandidates ? (
           <div className="explanation-candidate-panel page-scroll">
             <div className="draft-editor-header">
-              <div><p className="eyebrow">由你确认</p><h2>从讲解中提取知识点</h2></div>
+              <div><p className="eyebrow">独立于普通对话 · 由你确认</p><h2>整理为知识卡</h2></div>
               <button className="icon-button" aria-label="关闭知识点候选" onClick={() => setExplanationCandidates(null)}><X size={16} /></button>
             </div>
-            <p className="explanation-candidate-note">AI 已把讲解拆成独立概念。每张卡只解释自己的知识点，只写入你勾选的内容。</p>
+            <p className="explanation-candidate-note">AI 已从你指定的回答中识别独立概念。每张卡只解释自己的知识点，只写入你勾选的内容。</p>
             <div className="knowledge-candidate-list explanation-candidate-list">
               {explanationCandidates.map((candidate) => (
                 <article key={candidate.id} className={`knowledge-candidate${candidate.selected ? ' is-selected' : ''}`}>
@@ -1979,6 +3331,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
                       onClick={() => setExplanationCandidates((current) => current?.map((entry) => entry.id === candidate.id ? { ...entry, selected: !entry.selected } : entry) ?? null)}
                     >
                       {candidate.selected ? <CheckCircle2 size={18} /> : <Circle size={18} />}
+                      <span>{candidate.selected ? '已选' : '选择'}</span>
                     </button>
                     <button
                       className="candidate-main"
@@ -1986,7 +3339,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
                     >
                       <span>
                         <strong>{candidate.draft.title}</strong>
-                        <small>{candidate.decision === 'supplement' ? `补充已有卡「${candidate.draft.suggestedExistingCardTitle}」` : '新建知识卡'} · {Math.round(candidate.draft.confidence * 100)}% 可信</small>
+                        <small>{candidate.decision === 'supplement' ? `补充已有卡「${candidate.draft.suggestedExistingCardTitle}」` : '新建知识卡'} · 来自对话</small>
                       </span>
                       <ChevronRight className={candidate.expanded ? 'is-rotated' : ''} size={16} />
                     </button>
@@ -1999,7 +3352,8 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
                           <button className={candidate.decision === 'create' ? 'is-active' : ''} onClick={() => setExplanationCandidates((current) => current?.map((entry) => entry.id === candidate.id ? { ...entry, decision: 'create' } : entry) ?? null)}>另建新卡</button>
                         </div>
                       ) : null}
-                      <label className="field"><span>知识点名称</span><input value={candidate.draft.title} onChange={(event) => setExplanationCandidates((current) => current?.map((entry) => entry.id === candidate.id ? { ...entry, draft: { ...entry.draft, title: event.target.value } } : entry) ?? null)} /></label>
+                      <CandidateMergeNotice candidate={candidate} onOpenCard={onOpenCard} />
+                      <label className="field"><span>知识点名称</span><input value={candidate.draft.title} onChange={(event) => setExplanationCandidates((current) => current?.map((entry) => entry.id === candidate.id ? renameCandidate(entry, event.target.value) : entry) ?? null)} /></label>
                       <KnowledgeMarkdownEditor compact body={candidate.draft.body} onChange={(body) => setExplanationCandidates((current) => current?.map((entry) => entry.id === candidate.id ? { ...entry, draft: { ...entry.draft, body } } : entry) ?? null)} />
                       <AutomaticRelations
                         titles={candidate.draft.relationTitles}
@@ -2021,7 +3375,9 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
                 disabled={explanationSaving || !explanationCandidates.some((candidate) => candidate.selected) || explanationCandidates.some((candidate) => candidate.selected && !draftReady(candidate.draft))}
               >
                 {explanationSaving ? <LoaderCircle className="spin" size={15} /> : <Save size={15} />}
-                写入 {explanationCandidates.filter((candidate) => candidate.selected).length} 个知识点
+                {explanationCandidates.some((candidate) => candidate.selected)
+                  ? `写入 ${explanationCandidates.filter((candidate) => candidate.selected).length} 个知识点`
+                  : '请选择知识点'}
               </button>
             </div>
           </div>
@@ -2031,11 +3387,11 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
               {messages.length === 0 && (
                 <div className="ai-welcome">
                   <MessageCircleQuestion size={25} />
-                  <h2>先按自己的节奏读</h2>
-                  <p>遇到不懂的概念直接问我。我会同时查看当前文章和你以前学过的内容。</p>
+                  <h2>像平常聊天一样问我</h2>
+                  <p>我会结合当前文章、完整对话和你的知识库回答。只有你主动点击时，回答才会被整理成知识卡。</p>
                   <div className="prompt-starters">
-                    <button onClick={() => setQuestion('用直观例子解释这段内容的核心机制')}>用例子解释机制</button>
-                    <button onClick={() => setQuestion('它和我以前学过的哪些知识有关？')}>联系以前的知识</button>
+                    <button type="button" onClick={() => setQuestion('用直观例子解释这段内容的核心机制')}>用例子解释机制</button>
+                    <button type="button" onClick={() => setQuestion('它和我以前学过的哪些知识有关？')}>联系以前的知识</button>
                   </div>
                 </div>
               )}
@@ -2048,7 +3404,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
                           className="assistant-explanation-content"
                           onPointerUp={(event) => rememberAssistantSelection(message.id, event.currentTarget)}
                         >
-                          <ReactMarkdown remarkPlugins={[remarkGfm]}>{message.content}</ReactMarkdown>
+                          <AssistantMarkdown>{message.content}</AssistantMarkdown>
                         </div>
                       ) : <span className="typing-dots"><i /><i /><i /></span>}
                       {message.content && message.id !== streamingId ? (
@@ -2063,12 +3419,12 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
                           <div className="save-explanation-actions">
                             <button
                               className="save-explanation"
-                              title={assistantSelection?.messageId === message.id ? '把选中的讲解整理为知识卡' : '先在上方讲解中拖选文字'}
+                              title={assistantSelection?.messageId === message.id ? '只整理你选中的回答内容' : '先在上方回答中拖选文字'}
                               disabled={assistantSelection?.messageId !== message.id || Boolean(draftPreparing)}
                               onClick={() => void prepareDraft(message, assistantSelection?.messageId === message.id ? assistantSelection.text : '', 'selection')}
                             >
                               {draftPreparing?.messageId === message.id && draftPreparing.mode === 'selection' ? <LoaderCircle className="spin" size={14} /> : <Highlighter size={14} />}
-                              从选中提取
+                              整理选中内容
                             </button>
                             <button
                               className="save-explanation"
@@ -2076,7 +3432,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
                               onClick={() => void prepareDraft(message, message.content, 'full')}
                             >
                               {draftPreparing?.messageId === message.id && draftPreparing.mode === 'full' ? <LoaderCircle className="spin" size={14} /> : <Save size={14} />}
-                              从整段提取
+                              整理本次问答
                             </button>
                           </div>
                         </div>
@@ -2103,36 +3459,66 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
                 <div className="selection-context">
                   <Highlighter size={14} />
                   <span>{selectedText.slice(0, 120)}{selectedText.length > 120 ? '…' : ''}</span>
-                  <button onClick={() => setSelectedText('')}><X size={13} /></button>
+                  <button type="button" aria-label="清除引用正文" title="清除引用正文" onClick={() => setSelectedText('')}><X size={13} /></button>
                 </div>
               )}
               <textarea
                 value={question}
                 onChange={(event) => setQuestion(event.target.value)}
                 onKeyDown={(event) => {
-                  if (event.key === 'Enter' && !event.shiftKey) {
+                  if (event.key === 'Enter' && !event.shiftKey && speechInputState === 'idle') {
                     event.preventDefault()
                     void sendQuestion()
                   }
                 }}
-                placeholder={selectedText ? '直接发送引用，或补充你的问题…' : '问一个具体问题…'}
+                placeholder={
+                  speechInputState === 'recording'
+                    ? '正在听，请说话…'
+                    : speechInputState === 'transcribing'
+                      ? '正在把语音转成文字…'
+                      : selectedText
+                        ? '直接发送引用，或补充你的问题…'
+                        : '问一个具体问题…'
+                }
                 rows={3}
               />
               <div className="composer-actions">
-                <button data-selection-action className="text-button" onClick={() => void captureSelection()}><Highlighter size={14} /> 引用正文</button>
-                {streamingId ? (
-                  <button className="send-button stop" onClick={() => void stopChat()}><StopCircle size={17} /></button>
-                ) : (
+                <div className="composer-context-actions">
+                  <button type="button" data-selection-action className="text-button" onClick={() => void captureSelection()}><Highlighter size={14} /> 引用正文</button>
+                  <span className={`speech-status ${speechInputState}`} aria-live="polite">
+                    {speechInputState === 'recording' ? <><i />正在听</> : speechInputState === 'transcribing' ? '正在转写…' : ''}
+                  </span>
+                </div>
+                <div className="composer-submit-actions">
                   <button
-                    className="send-button"
-                    onClick={() => void sendQuestion()}
-                    disabled={!question.trim() && !selectedText.trim()}
-                    aria-label={selectedText && !question.trim() ? '发送引用并解释' : '发送问题'}
-                    title={selectedText && !question.trim() ? '发送引用并让 AI 解释' : '发送'}
+                    type="button"
+                    className={`speech-button ${speechInputState}`}
+                    onClick={toggleSpeechInput}
+                    disabled={speechInputState === 'requesting' || speechInputState === 'transcribing'}
+                    aria-label={speechInputState === 'recording' ? '停止录音并转成文字' : '语音输入'}
+                    aria-pressed={speechInputState === 'recording'}
+                    title={speechInputState === 'recording' ? '停止录音' : '语音输入'}
                   >
-                    <Send size={17} />
+                    {speechInputState === 'recording'
+                      ? <Square size={13} fill="currentColor" />
+                      : speechInputState === 'requesting' || speechInputState === 'transcribing'
+                        ? <LoaderCircle className="spin" size={16} />
+                        : <Mic size={17} />}
                   </button>
-                )}
+                  {streamingId ? (
+                    <button className="send-button stop" onClick={() => void stopChat()} aria-label="停止回答"><StopCircle size={17} /></button>
+                  ) : (
+                    <button
+                      className="send-button"
+                      onClick={() => void sendQuestion()}
+                      disabled={speechInputState !== 'idle' || (!question.trim() && !selectedText.trim())}
+                      aria-label={selectedText && !question.trim() ? '发送引用并解释' : '发送问题'}
+                      title={selectedText && !question.trim() ? '发送引用并让 AI 解释' : '发送'}
+                    >
+                      <Send size={17} />
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
           </>

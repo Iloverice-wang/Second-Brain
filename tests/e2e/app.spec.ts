@@ -3,38 +3,9 @@ import { createServer } from 'node:http'
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { ZhijiDatabase } from '../../src/main/database'
+import { DatabaseSync } from 'node:sqlite'
 
-const makeTextPdf = (text: string): Buffer => {
-  const escaped = text.replaceAll('\\', '\\\\').replaceAll('(', '\\(').replaceAll(')', '\\)')
-  const stream = [
-    'BT /F1 9 Tf 72 720 Td (Table 1. Comparison of dynamic exit-layer strategies.) Tj ET',
-    '72 702 m 540 702 l S',
-    'BT /F1 9 Tf 90 684 Td (Method) Tj ET',
-    'BT /F1 9 Tf 300 684 Td (Context-aware) Tj ET',
-    'BT /F1 9 Tf 90 666 Td (DEL) Tj ET',
-    'BT /F1 9 Tf 300 666 Td (Yes) Tj ET',
-    '72 652 m 540 652 l S',
-    `BT /F1 10 Tf 72 600 Td (${escaped}) Tj ET`
-  ].join('\n')
-  const objects = [
-    '<< /Type /Catalog /Pages 2 0 R >>',
-    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
-    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
-    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
-    `<< /Length ${Buffer.byteLength(stream)} >>\nstream\n${stream}\nendstream`
-  ]
-  let body = '%PDF-1.4\n'
-  const offsets = [0]
-  objects.forEach((object, index) => {
-    offsets.push(Buffer.byteLength(body))
-    body += `${index + 1} 0 obj\n${object}\nendobj\n`
-  })
-  const xrefOffset = Buffer.byteLength(body)
-  body += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`
-  body += offsets.slice(1).map((offset) => `${String(offset).padStart(10, '0')} 00000 n \n`).join('')
-  body += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`
-  return Buffer.from(body)
-}
+import { makeTextPdf } from './fixture-pdf'
 
 test('imports, archives, reads, and remembers a local article', async () => {
   const server = createServer((_request, response) => {
@@ -63,7 +34,7 @@ test('imports, archives, reads, and remembers a local article', async () => {
   const electronApp = await electron.launch({
     ...(executablePath ? { executablePath } : {}),
     args: [...(executablePath ? [] : ['.']), `--user-data-dir=${dataDirectory}`],
-    env: { ...process.env, NODE_ENV: 'test' }
+    env: { ...process.env, NODE_ENV: 'test', ZHIJI_AI_PROVIDER: 'api' }
   })
 
   try {
@@ -97,18 +68,35 @@ test('imports, archives, reads, and remembers a local article', async () => {
     await page.getByRole('button', { name: /CUDA Graph/ }).first().click()
     await expect(page.locator('.card-detail')).toContainText('来源轨迹')
     const knowledgeLayout = await page.evaluate(() => {
-      const list = document.querySelector('.library-list')?.getBoundingClientRect()
+      const map = document.querySelector('.knowledge-atlas-main')?.getBoundingClientRect()
+      const domains = document.querySelector('.knowledge-domain-nav')?.getBoundingClientRect()
       const detail = document.querySelector('.card-detail')?.getBoundingClientRect()
       const body = document.querySelector('.card-detail .knowledge-markdown')
-      if (!list || !detail || !body) throw new Error('知识卡双栏布局未出现')
+      if (!map || !domains || !detail || !body) throw new Error('知识地图三栏布局未出现')
       return {
-        listWidth: list.width,
+        mapWidth: map.width,
+        domainWidth: domains.width,
         detailWidth: detail.width,
         bodyFontSize: window.getComputedStyle(body).fontSize
       }
     })
-    expect(knowledgeLayout.detailWidth / knowledgeLayout.listWidth).toBeGreaterThan(1.7)
-    expect(knowledgeLayout.bodyFontSize).toBe('14px')
+    expect(knowledgeLayout.domainWidth).toBeLessThan(220)
+    expect(knowledgeLayout.mapWidth).toBeGreaterThan(430)
+    expect(knowledgeLayout.detailWidth).toBeGreaterThan(320)
+    expect(Number.parseFloat(knowledgeLayout.bodyFontSize)).toBeGreaterThanOrEqual(13)
+    expect(knowledgeLayout.bodyFontSize).toBe('16px')
+    await page.getByRole('button', { name: '专注阅读' }).click()
+    const readingBody = page.locator('.card-detail .knowledge-markdown')
+    await page.getByRole('button', { name: '放大知识卡字号' }).click()
+    await expect(readingBody).toHaveCSS('font-size', '20px')
+    await page.keyboard.press('Escape')
+    await expect(readingBody).toHaveCSS('font-size', '16px')
+    await page.getByRole('button', { name: '专注阅读' }).click()
+    await expect(readingBody).toHaveCSS('font-size', '20px')
+    await page.getByRole('button', { name: '恢复默认字号' }).click()
+    await expect(readingBody).toHaveCSS('font-size', '18px')
+    await page.getByRole('button', { name: '返回版图' }).click()
+    await page.screenshot({ path: join(process.cwd(), 'test-results', 'knowledge-atlas.png'), fullPage: true })
     await page.locator('.provenance-section button').click()
     await expect(page.getByRole('button', { name: '阅读模式' })).toHaveClass(/is-active/)
     await expect.poll(async () => page.evaluate(() => window.getSelection()?.toString() ?? ''), { timeout: 5_000 }).toContain('CUDA Graph 会把一组 GPU 操作记录成可重复提交的图')
@@ -202,6 +190,84 @@ test('imports, archives, reads, and remembers a local article', async () => {
   }
 })
 
+test('imports local PDFs through the file picker and retains readable text when AI is unavailable', async () => {
+  const dir = join(process.cwd(), 'test-results', 'local-pdf')
+  mkdirSync(dir, { recursive: true })
+  const pdf = join(dir, 'Local paper.pdf')
+  writeFileSync(pdf, makeTextPdf('Local paper shows a complete paragraph even when the academic translation is unavailable.'))
+  const client = await electron.launch({
+    args: ['.', `--user-data-dir=${dir}`],
+    env: { ...process.env, NODE_ENV: 'test', ZHIJI_AI_API_KEY: '', ZHIJI_AI_PROVIDER: 'api' }
+  })
+  try {
+    await client.evaluate(({ dialog }, path) => {
+      dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path] })
+    }, pdf)
+    const page = await client.firstWindow()
+    await page.getByRole('button', { name: '导入论文 PDF' }).click()
+    await page.getByRole('button', { name: '中文', exact: true }).click()
+    await expect(page.getByText('等待连接 AI', { exact: true })).toBeVisible()
+    await expect(page.locator('.paper-translated-paragraph p[lang="en"]').first()).toContainText('Local paper shows')
+    const again = await page.evaluate(() => window.zhiji.importLocalPaper())
+    expect(again?.warning).toContain('相同')
+    expect(await page.evaluate(() => window.zhiji.listSources())).toHaveLength(1)
+  } finally {
+    await client.close()
+  }
+})
+
+test('retains a learned card across sessions and schedules the next review only once', async () => {
+  const directory = join(process.cwd(), 'test-results', 'review-example')
+  mkdirSync(directory, { recursive: true })
+  const path = join(directory, 'zhiji.sqlite')
+  const db = new ZhijiDatabase(path)
+  const source = db.createSource({ kind: 'text', platform: 'local', title: '图像编码笔记' })
+  const card = db.saveCardDraft({ decision: 'create', draft: {
+    sourceId: source.id, title: 'Vision Transformer', aliases: ['ViT'], body: '图像分块并投影为向量序列。',
+    relationTitles: [], suggestedExistingCardId: null, suggestedExistingCardTitle: null, anchor: null, confidence: 1
+  } })
+  db.completeLearning(source.id, [card.id])
+  expect(db.getReviewQueue()).toHaveLength(0)
+  db.close()
+  const fixture = new DatabaseSync(path)
+  fixture.prepare('UPDATE knowledge_cards SET next_review_at = ? WHERE id = ?')
+    .run(new Date(Date.now() - 86400000).toISOString(), card.id)
+  fixture.prepare('INSERT INTO reviews(id,card_id,rating,question,answer,reviewed_at,next_review_at) VALUES(?,?,?,?,?,?,?)')
+    .run('past', card.id, 'forgot', 'ViT 是什么？', '上次只记得图像分块', new Date(Date.now() - 2 * 86400000).toISOString(), new Date(Date.now() - 86400000).toISOString())
+  fixture.close()
+  const client = await electron.launch({
+    args: ['.', `--user-data-dir=${directory}`],
+    env: { ...process.env, NODE_ENV: 'test', ZHIJI_AI_PROVIDER: 'api', ZHIJI_AI_API_KEY: '' }
+  })
+  try {
+    const page = await client.firstWindow()
+    await page.getByRole('button', { name: '复习', exact: true }).click()
+    await expect(page.locator('.review-card-title')).toHaveText('Vision Transformer')
+    await expect(page.getByText('图像分块并投影为向量序列。')).toHaveCount(0)
+    await expect(page.getByText('上次只记得图像分块')).toHaveCount(0)
+    await page.getByRole('textbox').fill('图像分成 patch')
+    await page.getByRole('textbox').press('Control+Enter')
+    await page.getByText(/上次作答/).click()
+    await expect(page.getByText('上次只记得图像分块')).toBeVisible()
+    await expect(page.getByText('4 天后')).toBeVisible()
+    await expect(page.locator('.review-answer')).toContainText('图像分块并投影')
+    await page.screenshot({ path: join(process.cwd(), 'test-results', 'daily-review.png') })
+    await page.getByRole('button', { name: /记住了/ }).click()
+    await expect(page.getByText(/本轮已复习 1 张/)).toBeVisible()
+    await expect(page.locator('.review-receipt')).toContainText('再复习')
+    await page.locator('.review-receipt button').click()
+    await expect(page.locator('.card-detail')).toContainText('Vision Transformer')
+    expect(await page.evaluate(() => window.zhiji.getReviewQueue())).toHaveLength(0)
+  } finally {
+    await client.close()
+  }
+  const after = new DatabaseSync(path, { readOnly: true })
+  expect(after.prepare('SELECT rating,answer FROM reviews ORDER BY reviewed_at DESC').all()).toMatchObject([
+    { rating: 'remembered', answer: '图像分成 patch' }, { rating: 'forgot', answer: '上次只记得图像分块' }
+  ])
+  after.close()
+})
+
 test('shows phone deliveries in a quiet waiting inbox', async () => {
   const dataDirectory = join(process.cwd(), 'test-results', 'electron-inbox-data')
   rmSync(dataDirectory, { recursive: true, force: true })
@@ -251,13 +317,26 @@ test('keeps an existing API Key untouched when saving other settings', async () 
   mkdirSync(dataDirectory, { recursive: true })
   const electronApp = await electron.launch({
     args: ['.', `--user-data-dir=${dataDirectory}`],
-    env: { ...process.env, NODE_ENV: 'test', ZHIJI_AI_API_KEY: 'existing-test-key' }
+    env: { ...process.env, NODE_ENV: 'test', ZHIJI_AI_PROVIDER: 'codex', ZHIJI_AI_API_KEY: 'existing-test-key' }
   })
 
   try {
     const page = await electronApp.firstWindow()
     await page.getByRole('button', { name: '设置', exact: true }).click()
-    await expect(page.getByText('保存在 macOS 钥匙串中，保存其他设置时不会重复写入。')).toBeVisible()
+    await expect(page.getByRole('group', { name: '界面缩放比例' })).toBeVisible()
+    await expect(page.getByRole('status')).toHaveText('100%')
+    const widthBeforeZoom = await page.evaluate(() => window.innerWidth)
+    await page.getByRole('button', { name: '放大界面' }).click()
+    await expect(page.getByRole('status')).toHaveText('110%')
+    await expect.poll(() => page.evaluate(() => window.innerWidth)).toBeLessThan(widthBeforeZoom)
+    await page.getByRole('button', { name: '还原' }).click()
+    await expect(page.getByRole('status')).toHaveText('100%')
+    await expect(page.getByRole('tab', { name: /Codex/ })).toHaveAttribute('aria-selected', 'true')
+    await expect(page.getByLabel('模型')).toHaveValue('auto')
+    await expect(page.getByLabel('推理强度')).toHaveValue('medium')
+    await expect(page.getByRole('radio', { name: '标准' })).toHaveAttribute('aria-checked', 'true')
+    await page.getByRole('tab', { name: /API/ }).click()
+    await expect(page.getByText('保存在 macOS 钥匙串中，切换到 Codex 也不会删除。')).toBeVisible()
     await expect(page.locator('input[type="password"]')).toHaveCount(0)
 
     await page.getByRole('button', { name: '保存设置' }).click()
@@ -268,6 +347,44 @@ test('keeps an existing API Key untouched when saving other settings', async () 
     await expect(page.locator('input[type="password"]')).toHaveAttribute('autocomplete', 'new-password')
     await page.getByRole('button', { name: '取消更换，沿用现有 Key' }).click()
     await expect(page.locator('input[type="password"]')).toHaveCount(0)
+  } finally {
+    await electronApp.close()
+  }
+})
+
+test('filters information sources with a compact platform sidebar', async () => {
+  const dataDirectory = join(process.cwd(), 'test-results', 'electron-source-categories-data')
+  rmSync(dataDirectory, { recursive: true, force: true })
+  mkdirSync(dataDirectory, { recursive: true })
+  const database = new ZhijiDatabase(join(dataDirectory, 'zhiji.sqlite'))
+  database.createSource({ kind: 'pdf', platform: 'paper', title: 'DEL 论文' })
+  database.createSource({ kind: 'web', platform: 'wechat', title: '投机解码公众号文章' })
+  database.createSource({ kind: 'web', platform: 'xiaohongshu', title: 'KV Cache 小红书笔记' })
+  database.createSource({ kind: 'web', platform: 'web', title: '历史小红书链接', url: 'http://xhslink.cn/o/example' })
+  database.createSource({ kind: 'web', platform: 'douyin', title: 'CUDA Graph 抖音讲解' })
+  database.close()
+
+  const electronApp = await electron.launch({
+    args: ['.', `--user-data-dir=${dataDirectory}`],
+    env: { ...process.env, NODE_ENV: 'test' }
+  })
+
+  try {
+    const page = await electronApp.firstWindow()
+    await page.getByRole('button', { name: '知识库', exact: true }).click()
+    await page.getByRole('button', { name: /信息源/ }).click()
+    const categoryNavigation = page.getByRole('navigation', { name: '信息源分类' })
+    await expect(categoryNavigation).toBeVisible()
+    for (const label of ['学术论文', '微信公众号', '小红书', '抖音']) {
+      await expect(categoryNavigation.getByRole('button', { name: new RegExp(label) })).toBeVisible()
+    }
+    await expect(page.getByText('DEL 论文')).toBeVisible()
+    await expect(page.getByText('投机解码公众号文章')).toHaveCount(0)
+
+    await categoryNavigation.getByRole('button', { name: /小红书/ }).click()
+    await expect(page.getByText('KV Cache 小红书笔记')).toBeVisible()
+    await expect(page.getByText('历史小红书链接')).toBeVisible()
+    await expect(page.locator('.library-source-row')).toHaveCount(2)
   } finally {
     await electronApp.close()
   }
@@ -299,6 +416,7 @@ test('offers whole-source knowledge candidates before completing a read', async 
       anchor: null, suggestedExistingCardId: null, suggestedExistingCardTitle: null, confidence: 1
     }
   })
+  database.saveSettings({ ...database.getSettings(), provider: 'api' })
   database.close()
 
   let cardDraftRequest = ''
@@ -314,7 +432,7 @@ test('offers whole-source knowledge candidates before completing a read', async 
     if (requestBody.stream) {
       chatRequest = requestBody.messages?.find((message) => message.role === 'user')?.content ?? ''
       response.writeHead(200, { 'content-type': 'text/event-stream' })
-      response.write(`data: ${JSON.stringify({ id: 'reading-chat', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { content: '草稿模型提出多个候选，目标模型并行验证这些候选。整段末尾不应被保存。' }, finish_reason: null }] })}\n\n`)
+      response.write(`data: ${JSON.stringify({ id: 'reading-chat', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { content: '草稿模型提出多个候选，目标模型并行验证这些候选。可写成 \\(p(y\\mid x)\\)。整段末尾不应被保存。' }, finish_reason: null }] })}\n\n`)
       response.end('data: [DONE]\n\n')
       return
     }
@@ -335,7 +453,7 @@ test('offers whole-source knowledge candidates before completing a read', async 
     response.end(JSON.stringify({
       id: 'knowledge-drafts', object: 'chat.completion', created: 0, model: 'test-model',
       choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify({ suggestedTitle: '投机解码中的并行草稿生成', cards: [
-        { title: '并行草稿生成', body: '并行草稿生成会在一次前向中预测多个候选 Token。\n\n候选仍需目标模型验证，不能直接当作最终输出。', relationTitles: ['投机解码'], sourceQuote: '并行草稿生成会在一次前向中预测多个候选 Token。', confidence: 0.95 },
+        { title: '并行草稿生成', matchingTerms: ['Parallel Drafting'], body: '并行草稿生成会在一次前向中预测多个候选 Token。\n\n候选仍需目标模型验证，不能直接当作最终输出。', relationTitles: ['投机解码'], sourceQuote: '并行草稿生成会在一次前向中预测多个候选 Token。', confidence: 0.95 },
         { title: 'P-EAGLE', body: 'P-EAGLE 是一种并行草稿生成方法，构建的候选需要交给目标模型验证。', relationTitles: ['并行草稿生成'], sourceQuote: 'P-EAGLE、DFlash 和 DSpark', confidence: 0.84 }
       ] }) } }]
     }))
@@ -350,6 +468,7 @@ test('offers whole-source knowledge candidates before completing a read', async 
       ...process.env,
       NODE_ENV: 'test',
       ZHIJI_AI_API_KEY: 'test-key',
+      ZHIJI_AI_PROVIDER: 'api',
       ZHIJI_AI_BASE_URL: `http://localhost:${address.port}`,
       ZHIJI_AI_MODEL: 'test-model'
     }
@@ -361,6 +480,9 @@ test('offers whole-source knowledge candidates before completing a read', async 
     await page.locator('.library-source-row .row-main').first().click()
     await expect(page.getByRole('heading', { name: '投机解码中的并行草稿生成' })).toBeVisible({ timeout: 15_000 })
     await expect(page.getByRole('button', { name: '查看 2 个候选' })).toBeVisible({ timeout: 15_000 })
+    await expect(page.locator('.ai-pane-toolbar')).toBeVisible()
+    await expect(page.locator('.ai-pane').getByText('陪读 AI', { exact: true })).toHaveCount(0)
+    await expect(page.locator('.ai-pane').getByText(/普通对话 · 当前/)).toHaveCount(0)
 
     const sourceWidthBeforeCollapse = await page.locator('.source-stage').evaluate((element) => element.getBoundingClientRect().width)
     await page.getByRole('button', { name: '收起旧知识' }).click()
@@ -395,6 +517,7 @@ test('offers whole-source knowledge candidates before completing a read', async 
       selection?.addRange(range)
     })
     await page.getByRole('button', { name: '引用正文' }).click()
+    await expect(page.getByText('已引用正文，可直接发送给 AI 解释')).toHaveCount(0)
     await expect(page.locator('.selection-context')).toContainText(directQuote)
     await expect(page.getByPlaceholder('直接发送引用，或补充你的问题…')).toBeVisible()
     const directSend = page.getByRole('button', { name: '发送引用并解释' })
@@ -409,10 +532,12 @@ test('offers whole-source knowledge candidates before completing a read', async 
 
     await page.getByPlaceholder('问一个具体问题…').fill('候选是怎样验证的？')
     await page.getByPlaceholder('问一个具体问题…').press('Enter')
-    const explanation = page.locator('.assistant-explanation-content').last()
+    const activeAssistantMessage = page.locator('.chat-message.assistant').last()
+    const explanation = activeAssistantMessage.locator('.assistant-explanation-content')
     await expect(explanation).toContainText('目标模型并行验证这些候选', { timeout: 10_000 })
-    await expect.poll(async () => explanation.evaluate((element) => window.getComputedStyle(element.closest('.assistant-message-body') as Element).fontSize)).toBe('13px')
-    const saveSelected = page.getByRole('button', { name: '从选中提取', exact: true }).last()
+    await expect(explanation.locator('.katex')).toBeVisible()
+    await expect.poll(async () => explanation.evaluate((element) => window.getComputedStyle(element.closest('.assistant-message-body') as Element).fontSize)).toBe('14.5px')
+    const saveSelected = activeAssistantMessage.getByRole('button', { name: '整理选中内容', exact: true })
     await expect(saveSelected).toBeDisabled()
     await explanation.evaluate((element) => {
       const node = element.querySelector('p')?.firstChild
@@ -428,22 +553,23 @@ test('offers whole-source knowledge candidates before completing a read', async 
       selection?.addRange(range)
       element.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 7, pointerType: 'mouse', isPrimary: true }))
     })
-    await expect(page.locator('.assistant-selection-preview')).toContainText('目标模型并行验证这些候选')
+    await expect(activeAssistantMessage.locator('.assistant-selection-preview')).toContainText('目标模型并行验证这些候选')
     await expect(saveSelected).toBeEnabled()
-    await page.screenshot({ path: join(process.cwd(), 'test-results', 'assistant-selection-save.png'), fullPage: true })
     await saveSelected.click()
-    await expect(page.getByRole('heading', { name: '从讲解中提取知识点' })).toBeVisible({ timeout: 10_000 })
+    await expect(page.getByRole('heading', { name: '整理为知识卡' })).toBeVisible({ timeout: 10_000 })
     expect(cardDraftRequest).toContain('目标模型并行验证这些候选')
     expect(cardDraftRequest).not.toContain('整段末尾不应被保存')
     const explanationCandidates = page.locator('.explanation-candidate-list .knowledge-candidate')
     await expect(explanationCandidates).toHaveCount(2)
+    await expect(page.getByRole('button', { name: '请选择知识点' })).toBeDisabled()
     await expect(explanationCandidates.nth(0)).toContainText('候选并行验证')
     await expect(explanationCandidates.nth(1)).toContainText('草稿模型')
     await explanationCandidates.nth(0).locator('.candidate-main').click()
+    await expect(explanationCandidates.nth(0).locator('.knowledge-markdown-preview')).toContainText('候选并行验证是指')
+    await explanationCandidates.nth(0).getByRole('button', { name: '编辑正文' }).click()
     await expect(explanationCandidates.nth(0).locator('textarea')).toHaveValue(/\u5019\u9009\u5e76\u884c\u9a8c\u8bc1\u662f\u6307/)
     await explanationCandidates.nth(1).locator('.candidate-check').click()
     await expect(page.getByRole('button', { name: '写入 1 个知识点' })).toBeEnabled()
-    await page.screenshot({ path: join(process.cwd(), 'test-results', 'explanation-knowledge-candidates.png'), fullPage: true })
     await page.getByRole('button', { name: '写入 1 个知识点' }).click()
     await expect(page.getByText('已写入 1 个独立知识点')).toBeVisible()
 
@@ -452,18 +578,22 @@ test('offers whole-source knowledge candidates before completing a read', async 
     await expect(page.getByText('并行草稿生成', { exact: true })).toBeVisible({ timeout: 15_000 })
     await expect(page.getByText('P-EAGLE', { exact: true })).toBeVisible()
     await expect(page.getByRole('button', { name: '确认写入 3 个知识点' })).toBeEnabled()
+    await page.getByRole('button', { name: '取消全选' }).click()
+    await expect(page.getByRole('button', { name: '确认写入 1 个知识点' })).toBeEnabled()
+    await page.getByRole('button', { name: '全选候选' }).click()
     const firstCandidate = page.locator('.knowledge-candidate').first()
     await firstCandidate.locator('.candidate-main').click()
+    await expect(firstCandidate.locator('blockquote')).toContainText(directQuote)
     await expect(firstCandidate.getByText('知识正文', { exact: true })).toBeVisible()
-    await expect(firstCandidate.locator('textarea')).toHaveValue(/并行草稿生成会在一次前向中预测多个候选 Token。/)
+    await expect(firstCandidate.locator('.knowledge-markdown-preview')).toContainText('并行草稿生成会在一次前向中预测多个候选 Token。')
     await expect(firstCandidate.getByRole('button', { name: '投机解码', exact: true })).toBeVisible()
     await expect(firstCandidate.getByText('只能连接你已经拥有的知识卡')).toHaveCount(0)
     await expect(firstCandidate.getByText('将保留本篇来源')).toHaveCount(0)
-    await page.screenshot({ path: join(process.cwd(), 'test-results', 'knowledge-candidates.png'), fullPage: true })
     await page.getByRole('button', { name: '确认写入 3 个知识点' }).click()
     await expect(page.getByText('本次学习完成，记录了 3 个知识点')).toBeVisible()
     const result = await page.evaluate(async () => ({ cards: await window.zhiji.listCards(), dashboard: await window.zhiji.dashboard() }))
     expect(result.cards).toHaveLength(4)
+    expect(result.cards.find(card => card.title === '并行草稿生成')?.aliases).toContain('Parallel Drafting')
     expect(result.dashboard.stats.learningCount).toBe(3)
     await page.getByRole('button', { name: '知识库', exact: true }).click()
     await page.getByRole('button', { name: /知识卡 4/ }).click()
@@ -472,14 +602,154 @@ test('offers whole-source knowledge candidates before completing a read', async 
     }).click()
     await expect(page.locator('.card-detail')).toContainText('并行草稿生成会在一次前向中预测多个候选 Token。')
     await expect(page.locator('.card-detail').getByText('10 秒抓住', { exact: true })).toHaveCount(0)
-    const relatedCard = page.locator('.card-detail .detail-section').filter({ hasText: '相关知识' }).getByRole('button', { name: '投机解码', exact: true })
+    const relatedCard = page.locator('.card-detail').getByRole('button', { name: '投机解码', exact: true })
     await expect(relatedCard).toBeVisible()
     await relatedCard.click()
     await expect(page.locator('.card-detail h2')).toHaveText('投机解码')
-    await page.screenshot({ path: join(process.cwd(), 'test-results', 'knowledge-card-detail.png'), fullPage: true })
+    await page.getByRole('button', { name: '专注图谱', exact: true }).click()
+    await expect(page.getByRole('button', { name: '退出专注', exact: true })).toBeVisible()
+    await expect(page.locator('.atlas-card-detail')).toBeHidden()
+    const focusedMap = await page.locator('.knowledge-neighborhood').boundingBox()
+    expect(focusedMap?.width ?? 0).toBeGreaterThan(1_000)
+    expect(focusedMap?.height ?? 0).toBeGreaterThan(650)
+    await page.getByRole('button', { name: '退出专注', exact: true }).click()
   } finally {
     await electronApp.close()
     await new Promise<void>((resolve) => mockServer.close(() => resolve()))
+  }
+})
+
+test('keeps a dense ten-neighbor knowledge garden readable', async () => {
+  const dataDirectory = join(process.cwd(), 'test-results', 'electron-dense-map-data')
+  rmSync(dataDirectory, { recursive: true, force: true })
+  mkdirSync(dataDirectory, { recursive: true })
+  const database = new ZhijiDatabase(join(dataDirectory, 'zhiji.sqlite'))
+  const source = database.createSource({ kind: 'text', platform: 'local', title: '推理解码知识图谱样本' })
+  const relatedTitles = [
+    '草稿模型',
+    '并行验证',
+    'Token 接受率',
+    'KV Cache',
+    'CUDA Graph',
+    'Suffix Decay',
+    'Causal Correction',
+    'P-EAGLE',
+    'DSpark',
+    'Jacobi 不动点迭代'
+  ]
+  relatedTitles.forEach((title) => {
+    database.saveCardDraft({
+      decision: 'create',
+      draft: {
+        title,
+        aliases: [],
+        body: `${title} 是推理解码知识网络中的一个可追溯概念。`,
+        relationTitles: [],
+        sourceId: source.id,
+        anchor: null,
+        suggestedExistingCardId: null,
+        suggestedExistingCardTitle: null,
+        confidence: 1
+      }
+    })
+  })
+  database.saveCardDraft({
+    decision: 'create',
+    draft: {
+      title: '自回归解码',
+      aliases: [],
+      body: '自回归解码按顺序生成 Token，并与草稿、验证、缓存和调度机制形成直接关系。',
+      relationTitles: relatedTitles,
+      sourceId: source.id,
+      anchor: null,
+      suggestedExistingCardId: null,
+      suggestedExistingCardTitle: null,
+      confidence: 1
+    }
+  })
+  database.saveSettings({ ...database.getSettings(), provider: 'api' })
+  database.close()
+
+  const electronApp = await electron.launch({
+    args: ['.', `--user-data-dir=${dataDirectory}`],
+    env: { ...process.env, NODE_ENV: 'test', ZHIJI_AI_PROVIDER: 'api' }
+  })
+
+  try {
+    const page = await electronApp.firstWindow()
+    await page.setViewportSize({ width: 1680, height: 1050 })
+    await page.getByRole('button', { name: '知识库', exact: true }).click()
+    await page.getByPlaceholder('搜索知识与来源').fill('自回归解码')
+    await page.getByRole('button', { name: /知识卡 11/ }).click()
+    await page.locator('.library-card-row').filter({ hasText: '自回归解码' }).click()
+    await expect(page.locator('.relation-map-item')).toHaveCount(10)
+    await expect(page.locator('.knowledge-neighborhood')).toHaveClass(/relation-density-dense/)
+
+    const layout = await page.locator('.knowledge-neighborhood').evaluate((map) => {
+      const mapBox = map.getBoundingClientRect()
+      const current = map.querySelector<HTMLElement>('.current-map-node')?.getBoundingClientRect()
+      const nodes = Array.from(map.querySelectorAll<HTMLElement>('.relation-map-item > button')).map((node) => node.getBoundingClientRect())
+      const overlaps = nodes.flatMap((first, index) => nodes.slice(index + 1).flatMap((second, offset) => {
+        const width = Math.max(0, Math.min(first.right, second.right) - Math.max(first.left, second.left))
+        const height = Math.max(0, Math.min(first.bottom, second.bottom) - Math.max(first.top, second.top))
+        return width * height > 1 ? [`${index}-${index + offset + 1}`] : []
+      }))
+      const currentOverlaps = current ? nodes.filter((node) => {
+        const width = Math.max(0, Math.min(current.right, node.right) - Math.max(current.left, node.left))
+        const height = Math.max(0, Math.min(current.bottom, node.bottom) - Math.max(current.top, node.top))
+        return width * height > 1
+      }).length : -1
+      const outside = nodes.filter((node) => node.left < mapBox.left || node.right > mapBox.right || node.top < mapBox.top || node.bottom > mapBox.bottom).length
+      return { overlaps, currentOverlaps, outside, width: mapBox.width, height: mapBox.height }
+    })
+    expect(layout.overlaps).toEqual([])
+    expect(layout.currentOverlaps).toBe(0)
+    expect(layout.outside).toBe(0)
+    expect(layout.height).toBeGreaterThanOrEqual(700)
+    await page.screenshot({ path: join(process.cwd(), 'test-results', 'knowledge-map-dense.png'), fullPage: true })
+    await page.getByRole('button', { name: '编辑关联' }).click()
+    await page.getByLabel('关联到知识卡').selectOption({ label: 'KV Cache' })
+    await page.getByLabel('关系类型').selectOption('uses')
+    await page.getByRole('button', { name: '替换关系' }).click()
+    await expect(page.locator('.relation-edge-label').filter({ hasText: '使用' })).toHaveCount(1)
+    await expect(page.locator('.relation-map-item')).toHaveCount(10)
+
+    await page.getByRole('button', { name: '专注图谱', exact: true }).click()
+    await expect(page.locator('.atlas-card-detail')).toBeHidden()
+    await expect(page.locator('.relation-map-item')).toHaveCount(10)
+    const focused = await page.locator('.knowledge-neighborhood').boundingBox()
+    expect(focused?.width ?? 0).toBeGreaterThan(1_100)
+    await page.screenshot({ path: join(process.cwd(), 'test-results', 'knowledge-map-dense-focused.png'), fullPage: true })
+    await page.getByRole('button', { name: '退出专注' }).click()
+    // Hold the model response until the user has navigated to a different card.
+    const revision = await page.evaluate(async () => {
+      const target = (await window.zhiji.listCards()).find((card) => card.title === '自回归解码')!
+      return (await window.zhiji.getCard(target.id))!.revisionCount
+    })
+    await electronApp.evaluate(({ ipcMain }) => {
+      ipcMain.removeHandler('cards:refine')
+      ipcMain.handle('cards:refine', (_, { cardId }) => new Promise((resolve) => {
+        ipcMain.once('test-release-refinement', (baseRevision) =>
+          resolve({ cardId, baseRevision, body: '延迟返回的自回归草稿。', relationTitles: ['待核对的概念'], confidence: 1 }))
+      }))
+    })
+    await page.getByRole('button', { name: 'AI 深化' }).click()
+    await expect(page.getByText('正在深化')).toBeVisible()
+    const follow = (title: string) => page.locator('.relation-map-item').filter({ hasText: title }).getByRole('button').click()
+    await follow('草稿模型')
+    await expect(page.locator('.card-detail > h2')).toHaveText('草稿模型')
+    expect(await electronApp.evaluate(({ ipcMain }, base) => ipcMain.emit('test-release-refinement', base), revision)).toBe(true)
+    await expect(page.getByRole('button', { name: 'AI 深化' })).toBeEnabled()
+    await expect(page.locator('.knowledge-refinement-preview')).toHaveCount(0)
+    await follow('自回归解码')
+    await expect(page.locator('.knowledge-refinement-preview')).toContainText('延迟返回的自回归草稿')
+    await page.getByRole('button', { name: '移除建议关联 待核对的概念' }).click()
+    await expect(page.locator('.refinement-links')).toHaveCount(0)
+    await page.getByRole('button', { name: '采用草稿' }).click()
+    await expect(page.locator('.knowledge-refinement-preview')).toHaveCount(0)
+    await expect(page.locator('.card-detail')).toContainText('延迟返回的自回归草稿')
+  } finally {
+    await electronApp.close()
   }
 })
 
@@ -520,10 +790,19 @@ test('searches, downloads, and reads an open paper as a clean English PDF and st
     if (request.method === 'POST' && request.url?.includes('/chat/completions')) {
       const chunks: Buffer[] = []
       for await (const chunk of request) chunks.push(Buffer.from(chunk))
-      const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { messages?: Array<{ content?: string }> }
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { messages?: Array<{ role?: string; content?: string }> }
       const system = body.messages?.[0]?.content ?? ''
-      const content = system.includes('专业学术译者')
-        ? JSON.stringify({ translations: [{ index: 0, chinese: 'DEL 会为自投机解码动态选择退出层与推测长度。' }] })
+      const user = body.messages?.find((message) => message.role === 'user')?.content ?? ''
+      const translationInput = system.includes('专业学术译者') ? JSON.parse(user) as {
+        paragraphs?: Array<{ index: number; kind?: string; text: string }>
+      } : null
+      const content = translationInput
+        ? JSON.stringify({ translations: (translationInput.paragraphs ?? []).map((paragraph) => ({
+            index: paragraph.index,
+            chinese: paragraph.kind === 'caption'
+              ? '表 1：动态退出层策略对比。'
+              : 'DEL 会为自投机解码动态选择退出层与推测长度。'
+          })) })
         : JSON.stringify({ suggestedTitle: '不应替换论文原题', cards: [{
             title: '动态退出层', aliases: ['Dynamic Exit Layer', 'DEL'],
             body: '根据当前上下文动态选择用于起草的退出层。', relationTitles: ['投机解码'],
@@ -550,6 +829,7 @@ test('searches, downloads, and reads an open paper as a clean English PDF and st
       ZHIJI_OPENALEX_BASE_URL: `http://127.0.0.1:${address.port}`,
       ZHIJI_ARXIV_BASE_URL: `http://127.0.0.1:${address.port}`,
       ZHIJI_AI_API_KEY: 'test-key',
+      ZHIJI_AI_PROVIDER: 'api',
       ZHIJI_AI_BASE_URL: `http://localhost:${address.port}`,
       ZHIJI_AI_MODEL: 'test-model'
     }
@@ -570,7 +850,7 @@ test('searches, downloads, and reads an open paper as a clean English PDF and st
       source.id
     ), { timeout: 20_000 }).toBe(1)
     await expect(page.locator('.translated-paper-page')).toHaveCount(1, { timeout: 15_000 })
-    await expect(page.locator('.original-paper-text-block')).toContainText('DEL dynamically selects the exit layer')
+    await expect(page.locator('.original-paper-text-block').filter({ hasText: 'DEL dynamically selects the exit layer' })).toBeVisible()
     await expect.poll(async () => page.evaluate(() => window.zhiji.browserState())).toMatchObject({ visible: false })
 
     await expect.poll(async () => page.evaluate(
@@ -586,6 +866,9 @@ test('searches, downloads, and reads an open paper as a clean English PDF and st
     await expect(page.locator('.paper-translated-paragraph')).toContainText('DEL 会为自投机解码动态选择退出层与推测长度。')
     await expect.poll(async () => page.locator('.paper-translated-paragraph p').first().evaluate((element) => window.getComputedStyle(element).textIndent)).toBe('32px')
     await expect(page.locator('.paper-visual-figure')).toHaveCount(1)
+    await page.getByRole('button', { name: '查看原页 · 1' }).click()
+    await expect(page.locator('.paper-visual-crop img')).toHaveCSS('left', '0px')
+    await page.getByRole('button', { name: '返回图表' }).click()
     await expect.poll(async () => page.locator('.paper-visual-figure img').evaluate((image) => (image as HTMLImageElement).naturalWidth)).toBeGreaterThan(0)
     await expect(page.locator('.translated-paper-page')).toHaveCount(0)
     await expect.poll(async () => page.evaluate(() => window.zhiji.browserState())).toMatchObject({ visible: false })
@@ -659,12 +942,103 @@ test('searches, downloads, and reads an open paper as a clean English PDF and st
     await page.mouse.move(highlightDrag.endX, highlightDrag.endY, { steps: 4 })
     await page.mouse.up()
     await expect.poll(async () => page.evaluate(() => window.getSelection()?.toString().trim())).toBe('自投机解码动态选择退出层')
+    const floatingToolbar = page.getByRole('toolbar', { name: '选中文字标注工具' })
+    await expect(floatingToolbar).toBeVisible()
+    const floatingBox = await floatingToolbar.boundingBox()
+    expect(floatingBox).not.toBeNull()
+    expect(Math.abs((floatingBox?.x ?? 0) + (floatingBox?.width ?? 0) / 2 - highlightDrag.endX)).toBeLessThan(70)
+    await expect(page.locator('.paper-annotation-toolbar')).toHaveCount(0)
     await page.getByRole('button', { name: '黄色高亮选中文字' }).click()
     await expect.poll(async () => page.evaluate((sourceId) => {
       const value = window.localStorage.getItem(`zhiji:paper-annotations:${sourceId}`)
       return value ? JSON.parse(value).length : 0
     }, source.id)).toBe(1)
-    await expect.poll(async () => page.evaluate(() => CSS.highlights.has('zhiji-paper-yellow'))).toBe(true)
+    await expect.poll(async () => page.evaluate(() => CSS.highlights.has('zhiji-paper-highlight-standard-yellow'))).toBe(true)
+    await expect(floatingToolbar).toHaveCount(0)
+
+    // Translation polling can replace paragraph DOM nodes after an annotation is saved.
+    // The persisted annotation must be re-anchored to the replacement text instead of
+    // keeping a Range whose containers have become disconnected.
+    await translatedParagraph.evaluate((element) => {
+      const paragraph = element.querySelector('p')
+      if (!paragraph) throw new Error('Translated paragraph was not found')
+      paragraph.innerHTML = paragraph.innerHTML
+    })
+    await expect.poll(async () => page.evaluate(() => {
+      const highlight = CSS.highlights.get('zhiji-paper-highlight-standard-yellow')
+      if (!highlight || highlight.size !== 1) return false
+      let connected = true
+      highlight.forEach((range) => {
+        connected = connected && range.startContainer.isConnected && range.endContainer.isConnected
+      })
+      return connected
+    })).toBe(true)
+    await page.waitForTimeout(1_800)
+    await expect.poll(async () => page.evaluate(() => {
+      const highlight = CSS.highlights.get('zhiji-paper-highlight-standard-yellow')
+      return Boolean(highlight && highlight.size === 1)
+    })).toBe(true)
+
+    const colorDrag = await translatedParagraph.evaluate((element) => {
+      const text = element.querySelector('p')?.firstChild
+      if (!(text instanceof Text)) throw new Error('Translated paragraph text node was not found')
+      const quote = 'DEL 会为'
+      const start = (text.nodeValue ?? '').indexOf(quote)
+      const first = document.createRange()
+      first.setStart(text, start)
+      first.setEnd(text, start + 1)
+      const last = document.createRange()
+      last.setStart(text, start + quote.length - 1)
+      last.setEnd(text, start + quote.length)
+      const firstRect = first.getBoundingClientRect()
+      const lastRect = last.getBoundingClientRect()
+      return { startX: firstRect.left + 1, startY: firstRect.top + firstRect.height / 2, endX: lastRect.right - 1, endY: lastRect.top + lastRect.height / 2 }
+    })
+    await page.mouse.move(colorDrag.startX, colorDrag.startY)
+    await page.mouse.down()
+    await page.mouse.move(colorDrag.endX, colorDrag.endY, { steps: 4 })
+    await page.mouse.up()
+    await expect(floatingToolbar).toBeVisible()
+    await page.waitForTimeout(2_600)
+    await expect.poll(async () => page.evaluate(() => window.getSelection()?.toString().trim())).toBe('DEL 会为')
+    await page.getByRole('button', { name: '选择下划线颜色' }).click()
+    await expect(page.getByRole('menuitemradio')).toHaveCount(70)
+    const underlinePaletteBox = await page.getByRole('menu', { name: '下划线颜色' }).boundingBox()
+    const readerBox = await page.locator('.paper-structured-reader').boundingBox()
+    expect(underlinePaletteBox).not.toBeNull()
+    expect(readerBox).not.toBeNull()
+    expect((underlinePaletteBox?.x ?? 0) + 1).toBeGreaterThanOrEqual(readerBox?.x ?? 0)
+    expect((underlinePaletteBox?.x ?? 0) + (underlinePaletteBox?.width ?? 0) - 1).toBeLessThanOrEqual((readerBox?.x ?? 0) + (readerBox?.width ?? 0))
+    await page.getByRole('button', { name: '选择下划线颜色' }).click()
+    await page.getByRole('button', { name: '选择涂鸦颜色' }).click()
+    await expect(page.getByRole('menuitemradio')).toHaveCount(70)
+    const highlightPaletteLayout = await page.getByRole('menu', { name: '涂鸦颜色' }).evaluate((palette) => {
+      const boundary = palette.getBoundingClientRect()
+      const options = Array.from(palette.querySelectorAll<HTMLElement>('.annotation-color-option'))
+      const overflow = options.flatMap((option, index) => {
+        const box = option.getBoundingClientRect()
+        return box.left < boundary.left || box.right > boundary.right
+          ? [{ index, left: box.left, right: box.right }]
+          : []
+      })
+      const sample = options.at(-1)
+      const grid = sample?.parentElement?.getBoundingClientRect()
+      const computed = sample ? window.getComputedStyle(sample) : null
+      return {
+        boundary: { left: boundary.left, right: boundary.right, width: boundary.width },
+        grid: grid ? { left: grid.left, right: grid.right, width: grid.width } : null,
+        sample: computed ? { width: computed.width, minWidth: computed.minWidth, padding: computed.padding } : null,
+        overflow
+      }
+    })
+    expect(highlightPaletteLayout.overflow).toEqual([])
+    await page.screenshot({ path: join(process.cwd(), 'test-results', 'paper-floating-color-palette.png'), fullPage: true })
+    await page.getByRole('menuitemradio', { name: '蓝色涂鸦笔', exact: true }).click()
+    await expect.poll(async () => page.evaluate((sourceId) => {
+      const value = window.localStorage.getItem(`zhiji:paper-annotations:${sourceId}`)
+      return value ? JSON.parse(value).length : 0
+    }, source.id)).toBe(2)
+    await expect.poll(async () => page.evaluate(() => CSS.highlights.has('zhiji-paper-highlight-standard-blue'))).toBe(true)
 
     const noteDrag = await translatedParagraph.evaluate((element) => {
       const text = element.querySelector('p')?.firstChild
@@ -693,11 +1067,11 @@ test('searches, downloads, and reads an open paper as a clean English PDF and st
     await expect.poll(async () => page.evaluate((sourceId) => {
       const value = window.localStorage.getItem(`zhiji:paper-annotations:${sourceId}`)
       return value ? JSON.parse(value).length : 0
-    }, source.id)).toBe(2)
+    }, source.id)).toBe(3)
     await page.screenshot({ path: join(process.cwd(), 'test-results', 'paper-chinese-annotations.png'), fullPage: true })
 
     await page.getByRole('button', { name: '英文', exact: true }).click()
-    await expect(page.locator('.original-paper-text-block')).toContainText('DEL dynamically selects the exit layer')
+    await expect(page.locator('.original-paper-text-block').filter({ hasText: 'DEL dynamically selects the exit layer' })).toBeVisible()
     await page.screenshot({ path: join(process.cwd(), 'test-results', 'paper-pdf-modes.png'), fullPage: true })
   } finally {
     await electronApp.close()
