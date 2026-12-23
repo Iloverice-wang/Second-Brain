@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -27,7 +27,7 @@ it('serves nested Unicode archive files and rejects malformed or escaping asset 
     const image = join(sourceDir, '图片', '示例 图.png')
     writeFileSync(image, 'fixture')
     writeFileSync(join(root, 'outside.txt'), 'outside')
-    expect(service.resolveAsset(source.id, '图片/%E7%A4%BA%E4%BE%8B%20%E5%9B%BE.png')).toBe(image)
+    expect(service.resolveAsset(source.id, '图片/%E7%A4%BA%E4%BE%8B%20%E5%9B%BE.png')).toBe(realpathSync(image))
     for (const path of ['%ZZ', '../../outside.txt', '..%5C..%5Coutside.txt', 'C%3A%5Coutside.txt', '图片', '图片/示例%20图.png%3Asecret']) {
       expect(service.resolveAsset(source.id, path)).toBeNull()
     }

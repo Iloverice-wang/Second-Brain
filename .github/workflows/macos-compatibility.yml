@@ -1,0 +1,69 @@
+name: macOS compatibility
+
+on:
+  push:
+    branches: [main, codex/windows]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-compatibility-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+      - name: Install locked dependencies
+        run: |
+          npm install --global pnpm@11.25.0
+          pnpm install --frozen-lockfile
+          node node_modules/electron/install.js
+      - name: Build macOS native helpers
+        run: |
+          pnpm native:ocr
+          pnpm native:speech
+          pnpm native:icon
+      - name: Verify local Vision OCR
+        run: |
+          node --input-type=module <<'JS'
+          import { createCanvas } from '@napi-rs/canvas'
+          import { writeFileSync } from 'node:fs'
+          const canvas = createCanvas(700, 180)
+          const context = canvas.getContext('2d')
+          context.fillStyle = 'white'
+          context.fillRect(0, 0, 700, 180)
+          context.fillStyle = 'black'
+          context.font = '60px Arial'
+          context.fillText('Vision Test 123', 24, 105)
+          writeFileSync('/tmp/zhiji-ocr-test.png', canvas.toBuffer('image/png'))
+          JS
+          native/bin/zhiji-ocr /tmp/zhiji-ocr-test.png > /tmp/zhiji-ocr-result.json
+          node -e "const r = require('/tmp/zhiji-ocr-result.json'); if (!r.text.includes('123') || !r.lines.length) throw Error('Vision did not recognize the fixture'); console.log(r.text)"
+      - name: Typecheck and unit tests
+        run: |
+          pnpm typecheck
+          pnpm exec vitest run --maxWorkers=2 --testTimeout=30000
+      - name: Build and test Electron application
+        run: |
+          pnpm build
+          pnpm exec playwright test --workers=1 --timeout=180000
+      - name: Package and verify macOS application
+        run: |
+          pnpm exec electron-builder --mac --dir --config.mac.identity=-
+          app=$(find dist -type d -name '知迹.app' -print -quit)
+          test -n "$app"
+          test -x "$app/Contents/Resources/native/zhiji-ocr"
+          test -x "$app/Contents/Resources/native/zhiji-speech"
+          ZHIJI_EXECUTABLE="$PWD/$app/Contents/MacOS/知迹" pnpm exec playwright test tests/e2e/app.spec.ts -g 'imports, archives' --workers=1 --timeout=180000
