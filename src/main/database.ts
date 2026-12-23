@@ -33,7 +33,7 @@ import { paperTranslationHasControlDamage, repairLatexControlCharacters } from '
 import { mergeKnowledgeMarkdown, toKnowledgeMarkdown } from '../shared/knowledge-body'
 import { inferKnowledgePath, normalizeKnowledgePath } from '../shared/knowledge-taxonomy'
 import { knowledgeIdentityMatches } from '../shared/knowledge-identity'
-import { relationNames, type RelationEdit } from '../shared/types'
+import { DEFAULT_CODEX_MODEL, relationNames, type RelationEdit } from '../shared/types'
 import { inferEdges, reviewPrompt } from './research'
 
 type SqlValue = string | number | bigint | null | Uint8Array
@@ -428,7 +428,7 @@ export class ZhijiDatabase {
 
     const defaults: Record<string, string> = {
       ai_provider: process.env.ZHIJI_AI_PROVIDER === 'api' ? 'api' : 'codex',
-      codex_model: 'auto',
+      codex_model: DEFAULT_CODEX_MODEL,
       codex_reasoning_effort: 'medium',
       codex_speed: 'standard',
       ai_base_url: process.env.ZHIJI_AI_BASE_URL || 'https://api.deepseek.com',
@@ -1785,7 +1785,7 @@ export class ZhijiDatabase {
     return {
       uiScale: Math.max(0.9, Math.min(Number(settings.ui_scale || 1), 1.4)),
       provider: settings.ai_provider === 'api' ? 'api' : 'codex',
-      codexModel: settings.codex_model || 'auto',
+      codexModel: settings.codex_model || DEFAULT_CODEX_MODEL,
       codexReasoningEffort: ['low', 'medium', 'high', 'xhigh'].includes(settings.codex_reasoning_effort)
         ? settings.codex_reasoning_effort as AiSettings['codexReasoningEffort']
         : 'medium',

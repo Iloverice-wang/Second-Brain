@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import {
   ALargeSmall,
   ArchiveRestore,
@@ -18,7 +18,7 @@ import {
   Upload
 } from 'lucide-react'
 import { MessageCircleMore, QrCode, Unplug } from 'lucide-react'
-import type { AiSettings, WeixinPairing, WeixinStatus } from '../../../shared/types'
+import { DEFAULT_CODEX_MODEL, type AiSettings, type CodexModelOption, type WeixinPairing, type WeixinStatus } from '../../../shared/types'
 import { errorMessage } from '../utils'
 import { isLocalModelUrl } from '../../../shared/local-model'
 
@@ -29,7 +29,7 @@ interface Props {
 const defaultSettings: AiSettings = {
   uiScale: 1,
   provider: 'codex',
-  codexModel: 'auto',
+  codexModel: DEFAULT_CODEX_MODEL,
   codexReasoningEffort: 'medium',
   codexSpeed: 'standard',
   baseUrl: 'https://api.deepseek.com',
@@ -49,6 +49,23 @@ export function SettingsView({ notify }: Props) {
   const [weixin, setWeixin] = useState<WeixinStatus | null>(null)
   const [pairing, setPairing] = useState<WeixinPairing | null>(null)
   const [weixinBusy, setWeixinBusy] = useState(false)
+  const [codexModels, setCodexModels] = useState<CodexModelOption[]>([])
+  const [modelsLoading, setModelsLoading] = useState(false)
+  const [modelsError, setModelsError] = useState<string | null>(null)
+  const refreshCodexModels = useCallback(async () => {
+    setModelsLoading(true)
+    setModelsError(null)
+    try {
+      setCodexModels(await window.zhiji.listCodexModels())
+    } catch (error) {
+      setModelsError(errorMessage(error))
+    } finally {
+      setModelsLoading(false)
+    }
+  }, [])
+  useEffect(() => {
+    if (settingsLoaded && settings.provider === 'codex') void refreshCodexModels()
+  }, [settingsLoaded, settings.provider, refreshCodexModels])
 
   useEffect(() => {
     void window.zhiji.getSettings()
@@ -127,7 +144,7 @@ export function SettingsView({ notify }: Props) {
           ? 'Codex 设置已保存，知迹中的 AI 任务将使用这组配置'
           : isLocalModelUrl(settings.baseUrl) ? '本机模型设置已保存'
           : replacingApiKey
-            ? '设置已保存，新的 API Key 已进入 macOS 钥匙串'
+            ? '设置已保存，新的 API Key 已由系统加密保存'
             : '设置已保存，继续使用现有 API Key',
         'success'
       )
@@ -207,7 +224,7 @@ export function SettingsView({ notify }: Props) {
             <button type="button" onClick={() => void changeUiScale(settings.uiScale + 0.1)} disabled={settings.uiScale >= 1.4} aria-label="放大界面"><Plus size={16} /></button>
           </div>
           <button type="button" className="ui-scale-reset" onClick={() => void changeUiScale(1)} disabled={settings.uiScale === 1}><RotateCcw size={14} />还原</button>
-          <small>快捷键：⌘+ 放大，⌘− 缩小，⌘0 还原</small>
+          <small>快捷键：{window.zhiji.platform === 'darwin' ? '⌘+ 放大，⌘− 缩小，⌘0 还原' : 'Ctrl++ 放大，Ctrl+− 缩小，Ctrl+0 还原'}</small>
         </div>
       </section>
 
@@ -223,7 +240,7 @@ export function SettingsView({ notify }: Props) {
                 <span className={`connection-dot ${weixin.state}`} />
                 <div>
                   <strong>{weixin.state === 'connected' ? '正在接收' : weixin.state === 'error' ? '需要重新绑定' : '等待恢复连接'}</strong>
-                  <small>{weixin.accountHint} · {weixin.launchAtLogin ? '已随 Mac 登录启动' : '打开知迹后接收'}</small>
+                  <small>{weixin.accountHint} · {weixin.launchAtLogin ? '已随系统登录启动' : '打开知迹后接收'}</small>
                 </div>
               </div>
               {weixin.lastError ? <p className="weixin-error">{weixin.lastError}</p> : null}
@@ -236,7 +253,7 @@ export function SettingsView({ notify }: Props) {
             </div>
           ) : (
             <div className="weixin-connect-copy">
-              <p>绑定后，微信公众号、小红书和抖音分享链接会自动排进知迹。Mac 睡眠或关机后，开机将从上次位置继续接收。</p>
+              <p>绑定后，微信公众号、小红书和抖音分享链接会自动排进知迹。电脑睡眠或关机后，开机将从上次位置继续接收。</p>
               {pairing?.state === 'error' ? <p className="weixin-error">{pairing.message}</p> : null}
               <button className="button primary" onClick={() => void pairWeixin()} disabled={weixinBusy}>
                 {weixinBusy ? <LoaderCircle className="spin" size={16} /> : <QrCode size={16} />}
@@ -270,16 +287,21 @@ export function SettingsView({ notify }: Props) {
                 <div><strong>使用本机 Codex</strong><small>沿用 ChatGPT 登录，需要联网。账号不支持所选模型时跟随本机默认模型。</small></div>
                 <span>联网推理</span>
               </div>
-              <label className="field">
-                <span>模型</span>
-                <select value={settings.codexModel} onChange={(event) => setSettings({ ...settings, codexModel: event.target.value })}>
-                  <option value="auto">跟随本机默认模型</option>
-                  <option value="gpt-5.5">GPT-5.5</option>
-                  <option value="gpt-5.6-sol">GPT-5.6 Sol</option>
-                  <option value="gpt-5.6-terra">GPT-5.6 Terra</option>
-                  <option value="gpt-5.4">GPT-5.4</option>
-                </select>
-              </label>
+              <div className="codex-model-field">
+                <label className="field">
+                  <span>模型</span>
+                  <select value={settings.codexModel} onChange={(event) => setSettings({ ...settings, codexModel: event.target.value })}>
+                    <option value="auto">跟随本机默认模型{codexModels.find(model => model.isDefault) ? `（${codexModels.find(model => model.isDefault)?.displayName}）` : ''}</option>
+                    {codexModels.map(model => <option key={model.id} value={model.id}>{model.displayName}</option>)}
+                    {settings.codexModel !== 'auto' && !codexModels.some(model => model.id === settings.codexModel) &&
+                      <option value={settings.codexModel}>{settings.codexModel === DEFAULT_CODEX_MODEL ? 'GPT-6.2 Sol' : settings.codexModel}{modelsLoading ? '' : '（当前设置）'}</option>}
+                  </select>
+                </label>
+                <button type="button" className="text-button" onClick={() => void refreshCodexModels()} disabled={modelsLoading}>
+                  {modelsLoading ? <LoaderCircle size={14} className="spin" /> : <RotateCcw size={14} />} {modelsLoading ? '正在同步' : '刷新模型'}
+                </button>
+                {modelsError && <small className="codex-model-error" role="status">{modelsError}</small>}
+              </div>
               <label className="field">
                 <span>推理强度</span>
                 <select value={settings.codexReasoningEffort} onChange={(event) => setSettings({ ...settings, codexReasoningEffort: event.target.value as AiSettings['codexReasoningEffort'] })}>
@@ -307,7 +329,7 @@ export function SettingsView({ notify }: Props) {
                 <div className="api-key-saved"><span>正在读取 API Key 状态…</span></div>
               ) : settings.hasApiKey && !editingApiKey ? (
                 <div className="api-key-saved">
-                  <div><span>API Key <em>已保存</em></span><strong>••••••••••••••••</strong><small>保存在 macOS 钥匙串中，切换到 Codex 也不会删除。</small></div>
+                  <div><span>API Key <em>已保存</em></span><strong>••••••••••••••••</strong><small>由系统加密保存在本机，切换到 Codex 也不会删除。</small></div>
                   <button type="button" className="button ghost" onClick={() => setEditingApiKey(true)}>更换 API Key</button>
                 </div>
               ) : (

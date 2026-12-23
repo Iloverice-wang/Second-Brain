@@ -5124,6 +5124,14 @@ kbd {
   line-height: 1.76;
 }
 
+.chat-model-label {
+  display: block;
+  color: var(--ink-muted);
+  font-size: 11px;
+  line-height: 1.5;
+  margin-top: 5px;
+}
+
 .assistant-message-body p:first-child {
   margin-top: 0;
 }
@@ -5654,6 +5662,21 @@ kbd {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.codex-model-field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 6px 10px;
+}
+.codex-model-field .text-button {
+  white-space: nowrap;
+  margin-bottom: 6px;
+}
+.codex-model-error {
+  grid-column: 1 / -1;
+  color: var(--ink-muted);
 }
 
 .field > span {

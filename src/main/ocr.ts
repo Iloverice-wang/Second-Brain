@@ -1,3 +1,4 @@
+import { recognizeWindows } from './windows-recognition'
 import { app } from 'electron'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
@@ -26,10 +27,11 @@ export class OcrService {
   }
 
   available(): boolean {
-    return existsSync(this.executablePath())
+    return process.platform === 'win32' || existsSync(this.executablePath())
   }
 
   async recognize(imagePath: string): Promise<OcrPayload> {
+    if (process.platform === 'win32') return JSON.parse(await recognizeWindows('ocr', imagePath))
     const executable = this.executablePath()
     if (!existsSync(executable)) {
       throw new Error('本地 OCR 组件尚未构建，请先运行 pnpm native:ocr')

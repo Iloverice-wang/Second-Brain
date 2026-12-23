@@ -26,7 +26,7 @@ it('detects nested Mac CLI binaries and skips directories or non-executables', (
     const cli = join(mac, 'codex')
     writeFileSync(cli, '', { mode: 0o700 })
     const invalid = join(dir, 'invalid')
-    writeFileSync(invalid, '', { mode: 0o600 })
+    if (process.platform !== 'win32') writeFileSync(invalid, '', { mode: 0o600 })
     expect(findCodexExecutable([], [dir, invalid])).toBeUndefined()
     expect(findCodexExecutable([dir], [])).toBe(cli)
   } finally {
@@ -376,6 +376,38 @@ describe('AiService OpenAI-compatible integration', () => {
     run.mockRejectedValueOnce(new Error('429 Too Many Requests'))
     await expect(ai.translateAcademicParagraphs([{ index: 1, text: 'A sentence.' }])).rejects.toThrow('429')
     expect(run).toHaveBeenCalledTimes(1)
+  })
+
+  it('reports the effective Codex model when a chat falls back to the local default', async () => {
+    const run = vi.fn(async (_messages, _settings, _signal, onModelResolved) => {
+      onModelResolved?.('auto')
+      return '这是备用模型回答。'
+    })
+    const ai = new AiService(database, new ApiKeyStore(join(directory, 'unused-secrets.json')), undefined, { run })
+    ai.saveSettings({ ...database.getSettings(), provider: 'codex', codexModel: 'gpt-6.2-sol' })
+    const events: ChatEvent[] = []
+    await ai.streamChat({ conversationId: 'fallback', sourceId: null, question: '你好', selectedText: null }, event => events.push(event))
+    expect(events.at(-1)).toMatchObject({ type: 'done', modelLabel: '本机默认模型（gpt-6.2-sol 不可用）' })
+  })
+
+  it('keeps a replacement chat cancellable after the previous request finishes', async () => {
+    const pending: Array<{ signal: AbortSignal; finish: (answer: string) => void }> = []
+    const run = vi.fn((_messages, _settings, signal: AbortSignal) =>
+      new Promise<string>(finish => pending.push({ signal, finish })))
+    const ai = new AiService(database, new ApiKeyStore(join(directory, 'unused-secrets.json')), undefined, { run })
+    ai.saveSettings({ ...database.getSettings(), provider: 'codex' })
+    const request = { conversationId: 'reused-id', sourceId: null, question: '你好', selectedText: null }
+    const events: ChatEvent[] = []
+    const old = ai.streamChat(request, event => events.push(event))
+    const current = ai.streamChat(request, event => events.push(event))
+    expect(pending[0].signal.aborted).toBe(true)
+    pending[0].finish('已取消的回答')
+    await old
+    ai.cancelChat(request.conversationId)
+    expect(pending[1].signal.aborted).toBe(true)
+    pending[1].finish('第二条已取消的回答')
+    await current
+    expect(events.map(event => event.type)).toEqual(['start', 'start'])
   })
 
   it('recovers architecture images from legacy Xiaohongshu sources stored as web pages', async () => {

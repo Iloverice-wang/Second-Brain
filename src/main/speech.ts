@@ -1,3 +1,4 @@
+import { recognizeWindows } from './windows-recognition'
 import { app } from 'electron'
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
@@ -46,7 +47,7 @@ export class SpeechService {
 
   async transcribe(audio: Uint8Array | ArrayBuffer): Promise<string> {
     const executable = this.executablePath()
-    if (!existsSync(executable)) {
+    if (process.platform !== 'win32' && !existsSync(executable)) {
       throw new Error('本地语音识别组件尚未构建，请先运行 pnpm native:speech')
     }
 
@@ -62,7 +63,9 @@ export class SpeechService {
     try {
       await writeFile(audioPath, bytes, { mode: 0o600 })
       let stdout = ''
-      try {
+      if (process.platform === 'win32') {
+        stdout = await recognizeWindows('speech', audioPath)
+      } else try {
         const result = await execFileAsync(executable, [audioPath, 'zh-CN'], {
           encoding: 'utf8',
           maxBuffer: 256 * 1024,
@@ -80,7 +83,7 @@ export class SpeechService {
       try {
         payload = JSON.parse(stdout.trim()) as NativeSpeechPayload
       } catch {
-        throw new Error('macOS 语音识别返回了无效结果')
+        throw new Error('语音识别返回了无效结果')
       }
       const text = payload.text?.trim() || ''
       if (!payload.ok || !text) throw new Error(speechErrorMessage(payload))

@@ -126,7 +126,7 @@ export function ReviewView({ notify, onOpenCard }: Props) {
                 event.preventDefault()
                 setRevealed(true)
               }
-            }} placeholder={revealed ? '本次未填写' : '先凭记忆回答，按 ⌘ Enter 对照知识卡…'} />
+            }} placeholder={revealed ? '本次未填写' : `先凭记忆回答，按 ${window.zhiji.platform === 'darwin' ? '⌘ Enter' : 'Ctrl+Enter'} 对照知识卡…`} />
         </label>
 
         {!revealed ? (

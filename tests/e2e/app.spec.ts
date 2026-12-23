@@ -1,11 +1,12 @@
 import { test, expect, _electron as electron } from '@playwright/test'
 import { createServer } from 'node:http'
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { ZhijiDatabase } from '../../src/main/database'
 import { DatabaseSync } from 'node:sqlite'
 
 import { makeTextPdf } from './fixture-pdf'
+import { DEFAULT_CODEX_MODEL } from '../../src/shared/types'
 
 test('imports, archives, reads, and remembers a local article', async () => {
   const server = createServer((_request, response) => {
@@ -217,8 +218,8 @@ test('imports local PDFs through the file picker and retains readable text when 
 })
 
 test('retains a learned card across sessions and schedules the next review only once', async () => {
-  const directory = join(process.cwd(), 'test-results', 'review-example')
-  mkdirSync(directory, { recursive: true })
+  mkdirSync(join(process.cwd(), 'test-results'), { recursive: true })
+  const directory = mkdtempSync(join(process.cwd(), 'test-results', 'review-example-'))
   const path = join(directory, 'zhiji.sqlite')
   const db = new ZhijiDatabase(path)
   const source = db.createSource({ kind: 'text', platform: 'local', title: '图像编码笔记' })
@@ -332,11 +333,11 @@ test('keeps an existing API Key untouched when saving other settings', async () 
     await page.getByRole('button', { name: '还原' }).click()
     await expect(page.getByRole('status')).toHaveText('100%')
     await expect(page.getByRole('tab', { name: /Codex/ })).toHaveAttribute('aria-selected', 'true')
-    await expect(page.getByLabel('模型')).toHaveValue('auto')
+    await expect(page.getByLabel('模型')).toHaveValue(DEFAULT_CODEX_MODEL)
     await expect(page.getByLabel('推理强度')).toHaveValue('medium')
     await expect(page.getByRole('radio', { name: '标准' })).toHaveAttribute('aria-checked', 'true')
     await page.getByRole('tab', { name: /API/ }).click()
-    await expect(page.getByText('保存在 macOS 钥匙串中，切换到 Codex 也不会删除。')).toBeVisible()
+    await expect(page.getByText('由系统加密保存在本机，切换到 Codex 也不会删除。')).toBeVisible()
     await expect(page.locator('input[type="password"]')).toHaveCount(0)
 
     await page.getByRole('button', { name: '保存设置' }).click()

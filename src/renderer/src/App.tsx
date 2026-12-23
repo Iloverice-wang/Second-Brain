@@ -68,12 +68,12 @@ export default function App() {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.metaKey && event.key.toLocaleLowerCase() === 'k') {
+      if ((window.zhiji.platform === 'darwin' ? event.metaKey : event.ctrlKey) && event.key.toLocaleLowerCase() === 'k') {
         event.preventDefault()
         setRoute('home')
         window.setTimeout(() => document.querySelector<HTMLInputElement>('[data-global-search]')?.focus(), 0)
       }
-      if (event.metaKey && event.key.toLocaleLowerCase() === 'o') {
+      if ((window.zhiji.platform === 'darwin' ? event.metaKey : event.ctrlKey) && event.key.toLocaleLowerCase() === 'o') {
         event.preventDefault()
         void window.zhiji.importFiles().then((results) => {
           if (results[0]) openSource(results[0].source)
@@ -116,9 +116,9 @@ export default function App() {
           })}
         </nav>
         <div className="nav-rail-spacer" />
-        <div className="nav-hint" title="全局搜索：⌘K">
+        <div className="nav-hint" title={window.zhiji.platform === 'darwin' ? '全局搜索：⌘K' : '全局搜索：Ctrl+K'}>
           <Search size={16} />
-          <span>⌘K</span>
+          <span>{window.zhiji.platform === 'darwin' ? '⌘K' : 'Ctrl+K'}</span>
         </div>
       </aside>
 

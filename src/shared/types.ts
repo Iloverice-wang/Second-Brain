@@ -246,6 +246,12 @@ export interface WeixinPairing {
 
 export type AiProvider = 'codex' | 'api'
 export type CodexReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh'
+export const DEFAULT_CODEX_MODEL = 'gpt-6.2-sol'
+export interface CodexModelOption {
+  id: string
+  displayName: string
+  isDefault: boolean
+}
 export type CodexSpeed = 'standard' | 'fast'
 
 export interface AiSettings {
@@ -272,6 +278,8 @@ export interface ChatMessage {
   id: string
   role: 'user' | 'assistant'
   content: string
+  status?: 'error' | 'stopped'
+  modelLabel?: string
   quotedText?: string | null
   citations?: Array<{
     type: 'current-source' | 'memory' | 'model'
@@ -297,6 +305,7 @@ export interface ChatEvent {
   type: 'start' | 'chunk' | 'done' | 'error'
   content?: string
   message?: string
+  modelLabel?: string
 }
 
 export interface ImportResult {
@@ -494,6 +503,7 @@ export interface ZhijiApi {
     question: string
   }): Promise<ReviewItem | null>
   getSettings(): Promise<AiSettings>
+  listCodexModels(): Promise<CodexModelOption[]>
   setUiScale(scale: number): Promise<number>
   onUiScaleChanged(callback: (scale: number) => void): () => void
   saveSettings(input: {
@@ -528,5 +538,5 @@ export interface ZhijiApi {
   exportBackup(): Promise<BackupResult>
   importBackup(): Promise<BackupResult>
   revealDataFolder(): Promise<void>
-  platform: 'darwin'
+  platform: string
 }

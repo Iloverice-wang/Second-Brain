@@ -117,7 +117,7 @@ class WeixinCredentialStore {
   }
 
   set(credentials: Credentials): void {
-    if (!safeStorage.isEncryptionAvailable()) throw new Error('macOS 钥匙串当前不可用')
+    if (!safeStorage.isEncryptionAvailable()) throw new Error('系统加密服务当前不可用')
     const encrypted = safeStorage.encryptString(JSON.stringify(credentials))
     writeFileSync(
       this.credentialPath,
@@ -196,7 +196,7 @@ export class WeixinInboxService {
         : null,
       lastReceivedAt: receiverState.lastReceivedAt,
       lastError: this.lastError,
-      launchAtLogin: app.getLoginItemSettings().openAtLogin
+      launchAtLogin: app.getLoginItemSettings(this.loginItemOptions()).openAtLogin
     }
   }
 
@@ -224,7 +224,14 @@ export class WeixinInboxService {
     this.store.clear()
     this.pairing = emptyPairing()
     this.lastError = null
-    app.setLoginItemSettings({ openAtLogin: false })
+    if (process.platform !== 'win32' || app.isPackaged)
+      app.setLoginItemSettings({ ...this.loginItemOptions(), openAtLogin: false })
+  }
+
+  private loginItemOptions(): { path?: string; args?: string[] } {
+    return process.platform === 'win32'
+      ? { path: process.env.PORTABLE_EXECUTABLE_FILE || process.execPath, args: ['--background'] }
+      : {}
   }
 
   private async pair(signal: AbortSignal): Promise<void> {
@@ -271,7 +278,9 @@ export class WeixinInboxService {
           if (!credentials.accountId || !credentials.token) throw new Error('微信返回的绑定凭据不完整')
           this.store.set(credentials)
           this.store.setState({ syncBuffer: '', ownerId: credentials.ownerId, lastReceivedAt: null })
-          app.setLoginItemSettings({ openAtLogin: true })
+          if (process.platform !== 'win32' || app.isPackaged) {
+            app.setLoginItemSettings({ ...this.loginItemOptions(), openAtLogin: true })
+          }
           this.pairing = { state: 'connected', qrDataUrl: null, message: '微信投递箱已连接' }
           this.pairingController = null
           this.start()

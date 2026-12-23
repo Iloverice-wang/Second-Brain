@@ -1,6 +1,6 @@
 # 知迹
 
-知迹是一款面向 macOS 的本地第二大脑：把微信公众号、网页、图片、PDF 等临时接触到的知识放进一个稳定的学习现场，原文居中、旧知识在左、陪读 AI 在右。AI 只提出解释和知识卡草稿，用户确认后才会写入长期记忆。
+知迹是一款面向 macOS 和 Windows 的本地第二大脑：把微信公众号、网页、图片、PDF 等临时接触到的知识放进一个稳定的学习现场，原文居中、旧知识在左、陪读 AI 在右。AI 只提出解释和知识卡草稿，用户确认后才会写入长期记忆。
 
 ## 课程版
 
@@ -12,7 +12,7 @@
 - 小红书图文笔记专用归档：提取标题、作者、正文与多张图片并保存到本地。
 - 抖音视频专用归档：提取作者、文案、话题、发布时间、封面、原视频及页面提供的字幕；受限内容仍保留原链接和页面快照。
 - WeiXinClawbot 手机投递箱：扫码绑定后，把手机微信收到的分享链接直接排入“待学习”；不经过 Hermes、不调用模型，Mac 重启后按持久化游标续取并去重。
-- 图片本地 OCR（macOS Vision，不上传图片）、PDF 文本提取、TXT/Markdown 导入。
+- 图片本地 OCR（macOS Vision / Windows 系统文字识别，不上传图片）、PDF 文本提取、TXT/Markdown 导入。
 - 学术论文搜索与精读：支持 OpenAlex、arXiv、精确编号/链接及本地 PDF。英文阅读保留原页，中文按阅读顺序重排，逐段保存译文；未译段落保留英文，可核对图表原页。
 - 原网页和阅读模式切换，正文中自动标记已经学过的概念。
 - 可用本机 Codex 登录（需联网）、本机兼容推理服务或云端兼容 API；对话与确认入库分开。
@@ -24,9 +24,33 @@
 - 全局全文搜索、中英文别名、译文检索、可编辑的知识关系图、专注读卡与按日主动回忆。
 - 在「专注阅读」里用 A− / A+ 调节正文（16–24 px），点字号恢复默认，Esc 返回图谱。AI 深化草稿按卡片和版本隔离，可移除建议关联再采用。
 - 复习时先独立回忆，按 ⌘ Enter 对照卡片和上次回答。自评前可看到实际间隔，结束后可查看每张卡的下次复习日期。
-- SQLite 本地存储、macOS 钥匙串加密 API Key、完整备份导出与恢复。
+- SQLite 本地存储、系统加密 API Key（macOS 钥匙串 / Windows DPAPI）、完整备份导出与恢复。
 
 ## 本地运行
+
+### Windows
+
+使用 Node.js 24 和 pnpm，在项目目录运行：
+
+```powershell
+pnpm install
+pnpm dev
+```
+
+Windows 使用系统 OCR 和简体中文语音识别组件，可在 Windows 设置的语言选项中安装对应语言包。
+构建后可运行 `pnpm start`。使用 `pnpm dist:win` 生成安装程序和便携版，或使用 `pnpm pack:win` 生成可直接启动的 Windows 应用目录。
+
+知迹默认选择 GPT-6.2 Sol。设置页通过已登录的本机 Codex 同步实际可用的模型，可手动刷新。真实连接和多轮对话测试使用独立资料库及合成文本，需要联网并消耗少量账号额度。
+
+```powershell
+pnpm typecheck
+pnpm test
+pnpm test:e2e
+$env:ZHIJI_TEST_REAL_CODEX_CHAT = '1'
+pnpm exec playwright test tests/e2e/codex-live.spec.ts
+```
+
+### macOS
 
 环境：Apple Silicon Mac、Node.js 24（含 node:sqlite）、pnpm、Xcode Command Line Tools。
 

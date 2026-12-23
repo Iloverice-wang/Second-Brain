@@ -1258,29 +1258,13 @@ const syncPaperAnnotationHighlights = (root: HTMLElement, annotations: PaperAnno
 const textBoundaryAtPoint = (x: number, y: number, root: HTMLElement | null): TextBoundary | null => {
   if (!root) return null
   const position = document.caretPositionFromPoint?.(x, y)
-  if (position?.offsetNode && root.contains(position.offsetNode)) {
+  if (position?.offsetNode instanceof Text && root.contains(position.offsetNode)) {
     return { node: position.offsetNode, offset: position.offset }
   }
   const legacyDocument = document as Document & { caretRangeFromPoint?: (left: number, top: number) => Range | null }
   const range = legacyDocument.caretRangeFromPoint?.(x, y)
-  if (!range || !root.contains(range.startContainer)) return null
+  if (!range || !(range.startContainer instanceof Text) || !root.contains(range.startContainer)) return null
   return { node: range.startContainer, offset: range.startOffset }
-}
-
-const rangeBetween = (first: TextBoundary, second: TextBoundary): Range | null => {
-  const firstBeforeSecond = first.node === second.node
-    ? first.offset <= second.offset
-    : Boolean(first.node.compareDocumentPosition(second.node) & Node.DOCUMENT_POSITION_FOLLOWING)
-  const start = firstBeforeSecond ? first : second
-  const end = firstBeforeSecond ? second : first
-  try {
-    const range = document.createRange()
-    range.setStart(start.node, start.offset)
-    range.setEnd(end.node, end.offset)
-    return range
-  } catch {
-    return null
-  }
 }
 
 const paperReadingRevision = (reading: PaperReadingData | null): string => reading
@@ -1438,6 +1422,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
   const [speechInputState, setSpeechInputState] = useState<SpeechInputState>('idle')
   const [selectedText, setSelectedText] = useState('')
   const [streamingId, setStreamingId] = useState<string | null>(null)
+  const activeChatRef = useRef<string | null>(null)
   const [explanationCandidates, setExplanationCandidates] = useState<CompletionCandidate[] | null>(null)
   const [assistantSelection, setAssistantSelection] = useState<{ messageId: string; text: string } | null>(null)
   const [draftPreparing, setDraftPreparing] = useState<{ messageId: string; mode: 'selection' | 'full' } | null>(null)
@@ -1468,7 +1453,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
   const readerSelectionRef = useRef('')
   const readerSelectionGestureRef = useRef(false)
   const readerSelectionLockedRef = useRef(false)
-  const readerSelectionStartRef = useRef<TextBoundary | null>(null)
+  const readerSelectionStartRef = useRef<number | null>(null)
   const readerSelectionSnapshotRef = useRef<ReaderSelectionSnapshot | null>(null)
   const readerSelectionGenerationRef = useRef(0)
   const deferredPaperReadingRef = useRef<PaperReadingData | null | undefined>(undefined)
@@ -1914,26 +1899,36 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
       void window.zhiji.hideBrowser()
       return
     }
+    let disposed = false
     void window.zhiji
       .showBrowser(source.id, 'english')
       .then(async (state) => {
+        if (disposed) return
         setBrowserState(state)
         if (source.status !== 'pending' || autoArchiveRequestedRef.current === source.id) return
         autoArchiveRequestedRef.current = source.id
         setArchiving(true)
         await new Promise((resolve) => window.setTimeout(resolve, source.platform === 'wechat' ? 500 : 1400))
+        if (disposed) return
         try {
           const archived = await window.zhiji.archiveCurrentSource(source.id)
+          if (disposed) return
           setSource(archived)
           notify('已自动保存原文，AI 正在后台整理标题和知识候选', 'success')
         } catch (error) {
-          notify(`自动归档未完成：${errorMessage(error)}。页面准备好后可点“重新归档”。`, 'neutral')
+          if (disposed) return
+          const latest = await window.zhiji.getSource(source.id).catch(() => null)
+          if (disposed) return
+          if (latest) setSource(latest)
+          notify(`自动归档未完成：${errorMessage(error)}。页面准备好后可点“保存离线版”或重新归档。`, 'neutral')
         } finally {
-          setArchiving(false)
+          if (!disposed) setArchiving(false)
         }
       })
-      .catch((error) => notify(errorMessage(error), 'error'))
+      .catch((error) => { if (!disposed) notify(errorMessage(error), 'error') })
     return () => {
+      disposed = true
+      setArchiving(false)
       void window.zhiji.hideBrowser()
     }
   }, [source, viewMode, notify])
@@ -1961,8 +1956,17 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
   }, [viewMode, source])
 
   useEffect(() => {
+    return () => {
+      const id = activeChatRef.current
+      activeChatRef.current = null
+      if (id) void window.zhiji.cancelChat(id).catch(() => {})
+      setStreamingId(null)
+    }
+  }, [sourceId])
+
+  useEffect(() => {
     const unsubscribe = window.zhiji.onChatEvent((event: ChatEvent) => {
-      if (!streamingId || event.conversationId !== streamingId) return
+      if (event.conversationId !== activeChatRef.current) return
       if (event.type === 'chunk' && event.content) {
         setMessages((current) =>
           current.map((message) =>
@@ -1973,21 +1977,26 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
         )
       }
       if (event.type === 'done') {
+        activeChatRef.current = null
+        setMessages(current => current.map(message => message.id === event.conversationId
+          ? { ...message, modelLabel: event.modelLabel }
+          : message))
         setStreamingId(null)
       }
       if (event.type === 'error') {
+        activeChatRef.current = null
         setStreamingId(null)
         setMessages((current) =>
           current.map((message) =>
             message.id === event.conversationId
-              ? { ...message, content: event.message || 'AI 回答失败，请稍后再试。' }
+              ? { ...message, status: 'error', content: event.message || 'AI 回答失败，请稍后再试。' }
               : message
           )
         )
       }
     })
     return unsubscribe
-  }, [streamingId])
+  }, [])
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ block: 'end', behavior: 'smooth' })
@@ -2365,7 +2374,10 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     setAnnotationNoteOpen(false)
     setAnnotationNote('')
     readerSelectionGestureRef.current = true
-    readerSelectionStartRef.current = textBoundaryAtPoint(event.clientX, event.clientY, readerRef.current)
+    const root = readerRef.current
+    const boundary = textBoundaryAtPoint(event.clientX, event.clientY, root)
+    const entry = root && boundary ? readerTextIndex(root).nodes.find(item => item.node === boundary.node) : null
+    readerSelectionStartRef.current = entry && boundary ? entry.start + boundary.offset : null
   }
 
   const settleReaderSelection = (text: string, range: Range | null = null): void => {
@@ -2406,8 +2418,15 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
   const finishReaderSelection = (event: ReactPointerEvent<HTMLDivElement>): void => {
     if (event.target instanceof Element && event.target.closest('[data-selection-action]')) return
     const start = readerSelectionStartRef.current
-    const end = textBoundaryAtPoint(event.clientX, event.clientY, readerRef.current)
-    const coordinateRange = start && end ? rangeBetween(start, end) : null
+    const root = readerRef.current
+    const boundary = textBoundaryAtPoint(event.clientX, event.clientY, root)
+    const entry = root && boundary ? readerTextIndex(root).nodes.find(item => item.node === boundary.node) : null
+    const end = entry && boundary ? entry.start + boundary.offset : null
+    // React may replace paragraph text nodes while a drag is in progress.
+    // Store offsets in the reader text rather than retaining detached nodes.
+    const coordinateRange = root && start !== null && end !== null
+      ? rangeFromReaderOffsets(root, Math.min(start, end), Math.max(start, end))
+      : null
     const coordinateText = coordinateRange?.toString().trim() ?? ''
     if (coordinateRange && coordinateText) {
       const selection = window.getSelection()
@@ -2415,7 +2434,9 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
       selection?.addRange(coordinateRange)
     }
     const selection = window.getSelection()
-    const activeRange = coordinateRange ?? (selection?.rangeCount ? selection.getRangeAt(0) : null)
+    const activeRange = coordinateText && coordinateRange
+      ? coordinateRange
+      : (selection?.rangeCount ? selection.getRangeAt(0) : null)
     const text = coordinateText || selectedTextInside(readerRef.current)
     settleReaderSelection(text, activeRange)
     if (text) showFloatingAnnotationToolbar(event.clientX, event.clientY)
@@ -2471,7 +2492,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
   const sendQuestion = async (): Promise<void> => {
     const typedQuestion = question.trim()
     const quotedText = selectedText.trim()
-    if (!source || (!typedQuestion && !quotedText) || streamingId || speechInputState !== 'idle') return
+    if (!source || (!typedQuestion && !quotedText) || activeChatRef.current || speechInputState !== 'idle') return
     const effectiveQuestion = typedQuestion || implicitSelectionQuestion
     const conversationId = crypto.randomUUID()
     const createdAt = new Date().toISOString()
@@ -2489,6 +2510,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
       createdAt
     }
     setMessages((current) => [...current, userMessage, assistantMessage])
+    activeChatRef.current = conversationId
     setStreamingId(conversationId)
     const request = {
       conversationId,
@@ -2496,7 +2518,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
       question: effectiveQuestion,
       selectedText: quotedText || null,
       history: messages
-        .filter((message) => message.content.trim())
+        .filter((message) => message.content.trim() && !message.status)
         .map((message) => ({
           role: message.role,
           content: message.content,
@@ -2505,13 +2527,27 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
     }
     setQuestion('')
     setSelectedText('')
-    await window.zhiji.sendChat(request)
+    try {
+      await window.zhiji.sendChat(request)
+    } catch (error) {
+      if (activeChatRef.current !== conversationId) return
+      activeChatRef.current = null
+      setStreamingId(null)
+      setMessages(current => current.map(message => message.id === conversationId
+        ? { ...message, content: errorMessage(error), status: 'error' }
+        : message))
+    }
   }
 
   const stopChat = async (): Promise<void> => {
-    if (!streamingId) return
-    await window.zhiji.cancelChat(streamingId)
+    const id = activeChatRef.current
+    if (!id) return
+    activeChatRef.current = null
     setStreamingId(null)
+    setMessages(current => current.map(message => message.id === id
+      ? { ...message, status: 'stopped' }
+      : message))
+    await window.zhiji.cancelChat(id).catch(error => notify(errorMessage(error), 'error'))
   }
 
   const rememberAssistantSelection = (messageId: string, element: HTMLElement): void => {
@@ -3406,8 +3442,10 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
                         >
                           <AssistantMarkdown>{message.content}</AssistantMarkdown>
                         </div>
-                      ) : <span className="typing-dots"><i /><i /><i /></span>}
-                      {message.content && message.id !== streamingId ? (
+                      ) : message.status === 'stopped' ? null : <span className="typing-dots"><i /><i /><i /></span>}
+                      {message.status === 'stopped' ? <small className="chat-model-label" role="status">已停止回答</small> : null}
+                      {message.modelLabel && !message.status ? <small className="chat-model-label">{message.modelLabel}</small> : null}
+                      {message.content && message.id !== streamingId && !message.status ? (
                         <div className="save-explanation-area">
                           {assistantSelection?.messageId === message.id ? (
                             <div className="assistant-selection-preview">

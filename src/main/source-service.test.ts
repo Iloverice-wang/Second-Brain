@@ -15,6 +15,28 @@ afterEach(() => {
   for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true })
 })
 
+it('serves nested Unicode archive files and rejects malformed or escaping asset paths', () => {
+  const root = mkdtempSync(join(tmpdir(), 'zhiji-asset-path-'))
+  directories.push(root)
+  const database = new ZhijiDatabase(join(root, 'test.sqlite'))
+  try {
+    const service = new SourceService(database, { available: () => false } as never, join(root, 'sources'))
+    const source = database.createSource({ kind: 'text', platform: 'local', title: '路径测试' })
+    const sourceDir = service.sourceDirectory(source.id)
+    mkdirSync(join(sourceDir, '图片'))
+    const image = join(sourceDir, '图片', '示例 图.png')
+    writeFileSync(image, 'fixture')
+    writeFileSync(join(root, 'outside.txt'), 'outside')
+    expect(service.resolveAsset(source.id, '图片/%E7%A4%BA%E4%BE%8B%20%E5%9B%BE.png')).toBe(image)
+    for (const path of ['%ZZ', '../../outside.txt', '..%5C..%5Coutside.txt', 'C%3A%5Coutside.txt', '图片', '图片/示例%20图.png%3Asecret']) {
+      expect(service.resolveAsset(source.id, path)).toBeNull()
+    }
+    expect(service.resolveAsset('..', 'outside.txt')).toBeNull()
+  } finally {
+    database.close()
+  }
+})
+
 it('preserves the previous page and article when a layout upgrade fails', async () => {
   const root = mkdtempSync(join(tmpdir(), 'zhiji-layout-'))
   directories.push(root)

@@ -26,6 +26,7 @@ import {
   type CodexTextRunner
 } from './codex-provider'
 import { OcrService } from './ocr'
+import { resolveArchivedAsset } from './local-asset-path'
 
 interface DraftPayload {
   title?: unknown
@@ -215,7 +216,7 @@ export class ApiKeyStore {
     if (!trimmed) return
     if (this.get() === trimmed) return
     if (!safeStorage.isEncryptionAvailable()) {
-      throw new Error('macOS 钥匙串暂时不可用，已有 API Key 未被修改。请解锁“登录”钥匙串后再更换 Key')
+      throw new Error('系统加密服务暂时不可用，已有 API Key 未被修改。请解锁系统后再更换 Key')
     }
     const encrypted = safeStorage.encryptString(trimmed)
     writeFileSync(this.path, JSON.stringify({ apiKey: encrypted.toString('base64') }), {
@@ -256,10 +257,7 @@ export class AiService {
     if (!url.startsWith(prefix)) return null
     const root = source.archivedHtmlPath ? dirname(source.archivedHtmlPath) : source.originalPath ? dirname(source.originalPath) : null
     if (!root) return null
-    const relativePath = decodeURIComponent(url.slice(prefix.length))
-    if (!relativePath || relativePath.split('/').includes('..')) return null
-    const path = join(root, relativePath)
-    return existsSync(path) ? path : null
+    return resolveArchivedAsset(root, url.slice(prefix.length))
   }
 
   private imageText(path: string | null): Promise<string> {
@@ -438,17 +436,21 @@ export class AiService {
     try {
       const settings = this.getSettings()
       if (settings.provider === 'codex') {
+        const signal = AbortSignal.timeout(60_000)
         const response = await this.codexRunner.run(
           [
-            { role: 'system', content: '这是连接测试。只输出 ZHIJI_OK，不要输出其他内容。' },
-            { role: 'user', content: '检查本机 Codex 登录与模型是否可用。' }
+            { role: 'system', content: '这是文本响应测试。只输出 ZHIJI_OK，不要输出其他内容。' },
+            { role: 'user', content: '请回复固定文本 ZHIJI_OK。无需执行任何检查或解释。' }
           ],
           {
             model: settings.codexModel,
             reasoningEffort: settings.codexReasoningEffort,
             speed: settings.codexSpeed
-          }
-        )
+          }, signal
+        ).catch(error => {
+          if (signal.aborted) throw new Error('Codex 连接检测超时，请检查网络后重试')
+          throw error
+        })
         if (!response.includes('ZHIJI_OK')) throw new Error('Codex 已响应，但连接测试返回了异常内容')
         const effort = { low: '低', medium: '中等', high: '高', xhigh: '超高' }[settings.codexReasoningEffort]
         const speed = settings.codexSpeed === 'fast' ? 'Fast' : '标准'
@@ -473,6 +475,11 @@ export class AiService {
     this.controllers.get(request.conversationId)?.abort()
     this.controllers.set(request.conversationId, controller)
     emit({ conversationId: request.conversationId, type: 'start' })
+    const timeout = setTimeout(() => {
+      if (controller.signal.aborted) return
+      controller.abort()
+      emit({ conversationId: request.conversationId, type: 'error', message: 'AI 回答超时，请重试或检查模型连接。' })
+    }, 180_000)
 
     try {
       const source = request.sourceId ? this.database.getSourceDetail(request.sourceId) : null
@@ -559,8 +566,17 @@ ${memoryContext}
             }
           ]
       const settings = this.getSettings()
+      let modelLabel = settings.provider === 'api' ? settings.model : settings.codexModel
       if (settings.provider === 'codex') {
-        const content = await this.complete(messages, false, controller.signal)
+        const content = await this.codexRunner.run(messages, {
+          model: settings.codexModel,
+          reasoningEffort: settings.codexReasoningEffort,
+          speed: settings.codexSpeed
+        }, controller.signal, (model) => {
+          modelLabel = model === 'auto'
+            ? (settings.codexModel === 'auto' ? '本机默认模型' : `本机默认模型（${settings.codexModel} 不可用）`)
+            : model
+        })
         if (!controller.signal.aborted) emit({ conversationId: request.conversationId, type: 'chunk', content })
       } else {
         const stream = await this.client().chat.completions.create(
@@ -573,13 +589,14 @@ ${memoryContext}
           if (content) emit({ conversationId: request.conversationId, type: 'chunk', content })
         }
       }
-      if (!controller.signal.aborted) emit({ conversationId: request.conversationId, type: 'done' })
+      if (!controller.signal.aborted) emit({ conversationId: request.conversationId, type: 'done', modelLabel })
     } catch (error) {
       if (!controller.signal.aborted) {
         emit({ conversationId: request.conversationId, type: 'error', message: this.errorMessage(error) })
       }
     } finally {
-      this.controllers.delete(request.conversationId)
+      clearTimeout(timeout)
+      if (this.controllers.get(request.conversationId) === controller) this.controllers.delete(request.conversationId)
     }
   }
 

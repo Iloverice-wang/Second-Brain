@@ -44,6 +44,8 @@ export class BrowserController {
       }
     })
     view.setBackgroundColor('#f4f1e9')
+    // Automated archive tests can load real video pages in a hidden window.
+    if (process.env.NODE_ENV === 'test') view.webContents.setAudioMuted(true)
     view.webContents.setZoomFactor(this.zoomFactor)
     view.setBounds(this.scaledBounds())
     view.setVisible(false)
@@ -84,6 +86,9 @@ export class BrowserController {
       ? `zhiji-asset://source/${source.id}/${encodeURIComponent(basename(localPaperPath))}`
       : source.url
     if (!targetUrl) throw new Error('这个信息源没有可打开的原始内容')
+    // A pending archive must never start reading the WebContents of a different
+    // source after the user switches articles. Each source gets its own view.
+    if (this.currentSourceId && this.currentSourceId !== source.id) this.destroy()
     const view = this.ensureView()
     if (this.currentSourceId !== source.id || !view.webContents.getURL()) {
       this.currentSourceId = source.id
@@ -106,7 +111,7 @@ export class BrowserController {
           contents.loadURL(targetUrl).then(loaded, error => { cleanup(); reject(error) })
         })
         this.loadPromise = ready.finally(() => {
-          if (this.loadingUrl !== targetUrl) return
+          if (this.view !== view || this.loadingUrl !== targetUrl) return
           this.loadPromise = null
           this.loadingUrl = null
         })
@@ -204,5 +209,9 @@ export class BrowserController {
       if (!this.view.webContents.isDestroyed()) this.view.webContents.close({ waitForBeforeUnload: false })
       this.view = null
     }
+    this.currentSourceId = null
+    this.loadingUrl = null
+    this.loadPromise = null
+    this.visible = false
   }
 }

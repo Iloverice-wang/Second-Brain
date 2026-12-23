@@ -160,7 +160,7 @@ export function HomeView({ onOpenSource, onOpenCard, onOpenLibrary, onReview, no
           placeholder="搜索知识点、文章原文或来源…"
           aria-label="搜索第二大脑"
         />
-        {searching ? <LoaderCircle className="spin" size={17} /> : <kbd>⌘ K</kbd>}
+        {searching ? <LoaderCircle className="spin" size={17} /> : <kbd>{window.zhiji.platform === 'darwin' ? '⌘ K' : 'Ctrl+K'}</kbd>}
       </section>
 
       {query.trim() && (

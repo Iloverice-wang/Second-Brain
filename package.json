@@ -15,6 +15,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:e2e": "pnpm build && playwright test",
+    "pack:win": "pnpm build && electron-builder --win --dir",
+    "dist:win": "pnpm build && electron-builder --win nsis portable",
     "pack:development": "electron-builder --mac --dir --config electron-builder.development.yml",
     "course": "electron . --course-demo --skip-background",
     "pack:course": "electron-builder --mac --dir --config electron-builder.course.yml",
@@ -69,21 +71,37 @@
     "appId": "app.zhiji.desktop",
     "productName": "知迹",
     "asar": true,
+    "win": {
+      "executableName": "Zhiji",
+      "icon": "assets/app-icon.png",
+      "target": ["nsis", "portable"],
+      "artifactName": "Zhiji-${version}-${arch}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "artifactName": "Zhiji-Setup-${version}-${arch}.${ext}"
+    },
+    "portable": {
+      "artifactName": "Zhiji-Portable-${version}-${arch}.${ext}"
+    },
     "files": [
       "out/**/*",
+      "assets/app-icon.png",
       "package.json"
     ],
-    "extraResources": [
-      {
-        "from": "native/bin/zhiji-ocr",
-        "to": "native/zhiji-ocr"
-      },
-      {
-        "from": "native/bin/zhiji-speech",
-        "to": "native/zhiji-speech"
-      }
-    ],
     "mac": {
+      "extraResources": [
+        {
+          "from": "native/bin/zhiji-ocr",
+          "to": "native/zhiji-ocr"
+        },
+        {
+          "from": "native/bin/zhiji-speech",
+          "to": "native/zhiji-speech"
+        }
+      ],
       "icon": "assets/app-icon.icns",
       "category": "public.app-category.education",
       "target": [

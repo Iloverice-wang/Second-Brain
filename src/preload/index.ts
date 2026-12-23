@@ -43,6 +43,7 @@ const api: ZhijiApi = {
   getReviewQueue: (limit) => ipcRenderer.invoke('reviews:queue', limit),
   submitReview: (input) => ipcRenderer.invoke('reviews:submit', input),
   getSettings: () => ipcRenderer.invoke('settings:get'),
+  listCodexModels: () => ipcRenderer.invoke('settings:codex-models'),
   setUiScale: (scale) => ipcRenderer.invoke('ui:set-scale', scale),
   onUiScaleChanged: (callback) => {
     const listener = (_event: Electron.IpcRendererEvent, scale: number): void => callback(scale)
@@ -75,7 +76,7 @@ const api: ZhijiApi = {
   exportBackup: () => ipcRenderer.invoke('backup:export'),
   importBackup: () => ipcRenderer.invoke('backup:import'),
   revealDataFolder: () => ipcRenderer.invoke('data:reveal'),
-  platform: 'darwin'
+  platform: process.platform
 }
 
 contextBridge.exposeInMainWorld('zhiji', api)

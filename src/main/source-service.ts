@@ -1,3 +1,4 @@
+import { fileURLToPath } from 'node:url'
 import { app } from 'electron'
 import type { WebContents } from 'electron'
 import { Readability } from '@mozilla/readability'
@@ -28,6 +29,7 @@ import type {
 import { ZhijiDatabase } from './database'
 import { OcrService } from './ocr'
 import { extractPaperLayout } from './paper-layout'
+import { resolveArchivedAsset } from './local-asset-path'
 
 export interface XiaohongshuNote {
   title: string
@@ -455,10 +457,8 @@ export class SourceService {
   }
 
   resolveAsset(sourceId: string, assetPath: string): string | null {
-    const root = resolve(this.sourceRoot, sourceId)
-    const target = resolve(root, decodeURIComponent(assetPath).replace(/^\/+/, ''))
-    if (target !== root && !target.startsWith(`${root}${sep}`)) return null
-    return existsSync(target) ? target : null
+    if (!/^[a-zA-Z0-9_-]+$/.test(sourceId)) return null
+    return resolveArchivedAsset(this.sourceRoot, `${sourceId}/${assetPath}`)
   }
 
   createWebSource(input: string): ImportResult {
@@ -586,7 +586,7 @@ export class SourceService {
         publishedAt: parsed?.publishedTime || null,
         archivedHtmlPath: articlePath,
         textPath,
-        screenshotPath,
+        screenshotPath: existsSync(screenshotPath) ? screenshotPath : null,
         originalPath,
         excerpt: (parsed?.excerpt || text).replace(/\s+/g, ' ').slice(0, 220),
         wordCount: countWords(text),
@@ -668,7 +668,7 @@ export class SourceService {
       publishedAt: note.publishedAt,
       archivedHtmlPath: input.articlePath,
       textPath: input.textPath,
-      screenshotPath: input.screenshotPath,
+      screenshotPath: existsSync(input.screenshotPath) ? input.screenshotPath : null,
       originalPath: input.originalPath,
       excerpt: note.description.slice(0, 220) || (videoFilename ? '视频已保存到本地' : '已保存视频页面快照'),
       wordCount: countWords(indexedText),
@@ -801,7 +801,7 @@ export class SourceService {
       publishedAt: note.publishedAt,
       archivedHtmlPath: input.articlePath,
       textPath: input.textPath,
-      screenshotPath: input.screenshotPath,
+      screenshotPath: existsSync(input.screenshotPath) ? input.screenshotPath : null,
       originalPath: input.originalPath,
       excerpt: description.slice(0, 220) || `已保存 ${localImages.length} 张图片`,
       wordCount: countWords(indexedText),
@@ -1041,21 +1041,40 @@ export class SourceService {
   }
 
   private async captureFullPage(contents: WebContents, screenshotPath: string): Promise<void> {
+    // A hidden or busy Chromium surface can stall screenshot capture on Windows.
+    // Keep HTML/text archiving usable even when a page cannot be captured.
+    const bounded = async <T>(operation: Promise<T>): Promise<T> => {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        return await Promise.race([
+          operation,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error('页面截图超时')), 6_000)
+          })
+        ])
+      } finally {
+        clearTimeout(timer)
+      }
+    }
     let attachedHere = false
     try {
       if (!contents.debugger.isAttached()) {
         contents.debugger.attach('1.3')
         attachedHere = true
       }
-      const result = (await contents.debugger.sendCommand('Page.captureScreenshot', {
+      const result = (await bounded(contents.debugger.sendCommand('Page.captureScreenshot', {
         format: 'png',
         captureBeyondViewport: true,
         fromSurface: true
-      })) as { data: string }
+      }))) as { data: string }
       writeFileSync(screenshotPath, Buffer.from(result.data, 'base64'))
     } catch {
-      const image = await contents.capturePage()
-      writeFileSync(screenshotPath, image.toPNG())
+      try {
+        const image = await bounded(contents.capturePage(undefined, { stayHidden: true, stayAwake: true }))
+        if (!image.isEmpty()) writeFileSync(screenshotPath, image.toPNG())
+      } catch {
+        // The source still retains its original document and extracted content.
+      }
     } finally {
       if (attachedHere && contents.debugger.isAttached()) contents.debugger.detach()
     }
@@ -1189,7 +1208,7 @@ export class SourceService {
       let localPath: string | null = null
       if (current.startsWith('file://')) {
         try {
-          localPath = decodeURIComponent(new URL(current).pathname)
+          localPath = fileURLToPath(current)
         } catch {
           localPath = null
         }

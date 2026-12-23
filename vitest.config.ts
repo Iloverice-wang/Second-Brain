@@ -11,6 +11,7 @@ export default defineConfig({
   },
   test: {
     environment: 'node',
+    ...(process.platform === 'win32' ? { maxWorkers: 2, testTimeout: 30_000 } : {}),
     include: ['src/**/*.test.ts', 'src/**/*.test.tsx'],
     coverage: {
       reporter: ['text', 'html']

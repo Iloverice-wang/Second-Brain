@@ -62,9 +62,11 @@ export interface PaperLayoutOptions {
 
 const popplerExecutableCandidates = (): string[] => [
   process.env.ZHIJI_PDFTOPPM,
-  '/opt/homebrew/bin/pdftoppm',
-  '/usr/local/bin/pdftoppm',
-  '/usr/bin/pdftoppm',
+  ...(process.platform === 'win32' ? [] : [
+    '/opt/homebrew/bin/pdftoppm',
+    '/usr/local/bin/pdftoppm',
+    '/usr/bin/pdftoppm'
+  ]),
   'pdftoppm'
 ].filter((candidate): candidate is string => Boolean(candidate))
 
@@ -93,7 +95,7 @@ const renderPaperPagesWithPoppler = async (
         '-l', String(pageCount),
         pdfPath,
         prefix
-      ], { timeout: 180_000, maxBuffer: 1024 * 1024 })
+      ], { timeout: 180_000, maxBuffer: 1024 * 1024, windowsHide: true })
       if (!outputPaths.every((path) => existsSync(path))) throw new Error('Poppler did not render every page')
       for (let index = 0; index < outputPaths.length; index += 1) {
         const pageNumber = index + 1

@@ -3,9 +3,12 @@ import {
   BrowserWindow,
   dialog,
   ipcMain,
+  Menu,
+  nativeImage,
   protocol,
   session,
-  shell
+  shell,
+  Tray
 } from 'electron'
 import { join, extname, isAbsolute } from 'node:path'
 import { closeSync, createReadStream, existsSync, openSync, readSync, rmSync, statSync } from 'node:fs'
@@ -22,6 +25,7 @@ import { WeixinInboxService } from './weixin-service'
 import { PaperService } from './paper-service'
 import { SpeechService } from './speech'
 import { seedCourseDemo } from './course-demo'
+import { listCodexModels } from './codex-provider'
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -66,6 +70,7 @@ let backup: BackupService | null = null
 let weixin: WeixinInboxService | null = null
 let papers: PaperService | null = null
 let speech: SpeechService | null = null
+let tray: Tray | null = null
 
 const UI_SCALE_MIN = 0.9
 const UI_SCALE_MAX = 1.4
@@ -156,8 +161,9 @@ const createWindow = (): void => {
     show: !backgroundTest,
     focusable: !backgroundTest,
     title: isDevelopmentEdition ? '知迹开发版' : '知迹',
-    titleBarStyle: 'hiddenInset',
-    trafficLightPosition: { x: 18, y: 18 },
+    ...(process.platform === 'darwin'
+      ? { titleBarStyle: 'hiddenInset' as const, trafficLightPosition: { x: 18, y: 18 } }
+      : { autoHideMenuBar: true }),
     backgroundColor: '#f5f2ea',
     webPreferences: {
       preload: join(__dirname, '../preload/index.cjs'),
@@ -382,6 +388,7 @@ const registerIpc = (): void => {
   handle('reviews:submit', (_event, input) => requireServices().database.submitReview(input))
 
   handle('settings:get', () => requireServices().ai.getSettings())
+  handle('settings:codex-models', () => listCodexModels())
   handle('ui:set-scale', (_event, value: number) => applyUiScale(value))
   handle('settings:save', (_event, input) => {
     const services = requireServices()
@@ -453,14 +460,21 @@ const registerIpc = (): void => {
     const recoveryPath = join(app.getPath('userData'), `before-import-${Date.now()}.zhiji-backup`)
     await services.backup.exportTo(recoveryPath)
     const staged = await services.backup.stageImport(result.filePaths[0])
+    services.weixin.stop()
     services.database.close()
     database = null
-    BackupService.installStagedBackup({
-      staged,
-      databasePath: join(app.getPath('userData'), 'zhiji.sqlite'),
-      sourcesPath: services.sources.sourceRoot
-    })
-    app.relaunch()
+    try {
+      BackupService.installStagedBackup({
+        staged,
+        databasePath: join(app.getPath('userData'), 'zhiji.sqlite'),
+        sourcesPath: services.sources.sourceRoot
+      })
+    } catch (error) {
+      dialog.showErrorBox('恢复备份失败', `${error instanceof Error ? error.message : String(error)}\n\n恢复前备份：${recoveryPath}\n知迹将重新启动。`)
+    }
+    // The portable NSIS launcher extracts the runtime to a temporary directory.
+    // Restart the original launcher instead of its soon-to-be-removed executable.
+    app.relaunch(process.env.PORTABLE_EXECUTABLE_FILE ? { execPath: process.env.PORTABLE_EXECUTABLE_FILE } : undefined)
     app.exit(0)
     return { canceled: false, path: result.filePaths[0] }
   })
@@ -483,6 +497,16 @@ app.whenReady().then(async () => {
   })
   registerProtocol()
   registerIpc()
+  if (process.platform === 'win32' && process.env.NODE_ENV !== 'test') {
+    const icon = nativeImage.createFromPath(join(app.getAppPath(), 'assets', 'app-icon.png'))
+    tray = new Tray(icon.resize({ width: 24, height: 24 }))
+    tray.setToolTip('知迹')
+    tray.setContextMenu(Menu.buildFromTemplate([
+      { label: '打开知迹', click: createWindow },
+      { label: '退出知迹', click: () => app.quit() }
+    ]))
+    tray.on('click', createWindow)
+  }
   const openedAtLogin = app.getLoginItemSettings().wasOpenedAtLogin
   if (process.argv.includes('--background') || (openedAtLogin && !process.argv.includes('--force-ui'))) void app.dock?.hide()
   else createWindow()
@@ -512,6 +536,8 @@ app.whenReady().then(async () => {
 app.on('second-instance', () => createWindow())
 
 app.on('before-quit', () => {
+  tray?.destroy()
+  tray = null
   weixin?.stop()
   weixin = null
   papers = null
@@ -521,6 +547,6 @@ app.on('before-quit', () => {
 })
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin' || !weixin?.status().configured) app.quit()
+  if (!weixin?.status().configured || (process.platform !== 'darwin' && !tray)) app.quit()
   else void app.dock?.hide()
 })

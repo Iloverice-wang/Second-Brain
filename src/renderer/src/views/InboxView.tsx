@@ -59,7 +59,7 @@ export function InboxView({ onOpenSource, notify, onCountChange }: Props) {
         <div className="inbox-empty">
           <span><Inbox size={25} /></span>
           <h2>暂时没有待学习内容</h2>
-          <p>把微信公众号、小红书或抖音链接发给 WeiXinClawbot，Mac 开机后会自动出现在这里。</p>
+          <p>把微信公众号、小红书或抖音链接发给 WeiXinClawbot，电脑开机后会自动出现在这里。</p>
         </div>
       ) : (
         <section className="inbox-list" aria-label="待学习链接">

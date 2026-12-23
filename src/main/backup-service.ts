@@ -9,11 +9,12 @@ import {
   mkdtempSync,
   mkdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve, sep } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { z } from 'zod'
 import { ZhijiDatabase } from './database'
@@ -89,16 +90,69 @@ export class BackupService {
     databasePath: string
     sourcesPath: string
   }): void {
-    for (const suffix of ['', '-wal', '-shm']) {
-      const existing = `${input.databasePath}${suffix}`
-      if (existsSync(existing)) rmSync(existing, { force: true })
+    // Older backup databases contain absolute paths from the exporting computer.
+    // Rebase archived files against the restored source tree before installing.
+    const restored = new ZhijiDatabase(input.staged.databasePath)
+    try {
+      for (const source of restored.listSources(Number.MAX_SAFE_INTEGER)) {
+        const rebase = (value: string | null): string | null => {
+          if (!value) return value
+          const parts = value.split(/[\\/]/)
+          const index = parts.lastIndexOf(source.id)
+          if (index < 0) return value
+          const tail = parts.slice(index + 1)
+          const root = resolve(input.staged.sourcesPath, source.id)
+          const candidate = resolve(root, ...tail)
+          if (!candidate.startsWith(root + sep) || !existsSync(candidate)) return value
+          return join(input.sourcesPath, source.id, ...tail)
+        }
+        restored.updateSource(source.id, {
+          originalPath: rebase(source.originalPath),
+          archivedHtmlPath: rebase(source.archivedHtmlPath),
+          textPath: rebase(source.textPath),
+          screenshotPath: rebase(source.screenshotPath)
+        })
+      }
+    } finally {
+      restored.close()
     }
-    copyFileSync(input.staged.databasePath, input.databasePath)
-    if (existsSync(input.sourcesPath)) rmSync(input.sourcesPath, { recursive: true, force: true })
-    if (existsSync(input.staged.sourcesPath)) {
-      cpSync(input.staged.sourcesPath, input.sourcesPath, { recursive: true })
-    } else {
-      mkdirSync(input.sourcesPath, { recursive: true })
+    // Prepare both replacements on the destination volume before touching the
+    // live library. Keep the old pair until every rename has succeeded.
+    const transaction = mkdtempSync(join(dirname(input.databasePath), 'zhiji-restore-'))
+    const incomingDatabase = join(transaction, 'incoming.sqlite')
+    const incomingSources = join(transaction, 'incoming-sources')
+    const moves: Array<[string, string]> = []
+    let preserveTransaction = false
+    const move = (from: string, to: string): void => {
+      renameSync(from, to)
+      moves.push([from, to])
+    }
+    try {
+      copyFileSync(input.staged.databasePath, incomingDatabase)
+      if (existsSync(input.staged.sourcesPath)) cpSync(input.staged.sourcesPath, incomingSources, { recursive: true })
+      else mkdirSync(incomingSources)
+
+      for (const suffix of ['', '-wal', '-shm']) {
+        const existing = `${input.databasePath}${suffix}`
+        if (existsSync(existing)) move(existing, join(transaction, `previous.sqlite${suffix}`))
+      }
+      if (existsSync(input.sourcesPath)) move(input.sourcesPath, join(transaction, 'previous-sources'))
+      move(incomingDatabase, input.databasePath)
+      move(incomingSources, input.sourcesPath)
+    } catch (error) {
+      for (const [from, to] of moves.reverse()) {
+        try {
+          renameSync(to, from)
+        } catch {
+          preserveTransaction = true
+        }
+      }
+      if (preserveTransaction) {
+        throw new Error(`恢复未完成，原资料已保留在 ${transaction}。请从恢复前备份重新导入。`, { cause: error })
+      }
+      throw error
+    } finally {
+      if (!preserveTransaction) rmSync(transaction, { recursive: true, force: true })
     }
     rmSync(input.staged.directory, { recursive: true, force: true })
   }
