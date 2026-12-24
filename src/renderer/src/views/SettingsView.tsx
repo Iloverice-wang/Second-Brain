@@ -105,7 +105,7 @@ export function SettingsView({ notify }: Props) {
   }
 
   const disconnectWeixin = async (): Promise<void> => {
-    if (!window.confirm('断开后，手机发来的链接不会再进入知迹。确定断开吗？')) return
+    if (!window.confirm('断开后，手机发来的链接不会再进入Second Brain。确定断开吗？')) return
     await window.zhiji.disconnectWeixin()
     setPairing(null)
     setWeixin(await window.zhiji.getWeixinStatus())
@@ -141,7 +141,7 @@ export function SettingsView({ notify }: Props) {
       setEditingApiKey(false)
       notify(
         settings.provider === 'codex'
-          ? 'Codex 设置已保存，知迹中的 AI 任务将使用这组配置'
+          ? 'Codex 设置已保存，Second Brain中的 AI 任务将使用这组配置'
           : isLocalModelUrl(settings.baseUrl) ? '本机模型设置已保存'
           : replacingApiKey
             ? '设置已保存，新的 API Key 已由系统加密保存'
@@ -240,7 +240,7 @@ export function SettingsView({ notify }: Props) {
                 <span className={`connection-dot ${weixin.state}`} />
                 <div>
                   <strong>{weixin.state === 'connected' ? '正在接收' : weixin.state === 'error' ? '需要重新绑定' : '等待恢复连接'}</strong>
-                  <small>{weixin.accountHint} · {weixin.launchAtLogin ? '已随系统登录启动' : '打开知迹后接收'}</small>
+                  <small>{weixin.accountHint} · {weixin.launchAtLogin ? '已随系统登录启动' : '打开Second Brain后接收'}</small>
                 </div>
               </div>
               {weixin.lastError ? <p className="weixin-error">{weixin.lastError}</p> : null}
@@ -253,7 +253,7 @@ export function SettingsView({ notify }: Props) {
             </div>
           ) : (
             <div className="weixin-connect-copy">
-              <p>绑定后，微信公众号、小红书和抖音分享链接会自动排进知迹。电脑睡眠或关机后，开机将从上次位置继续接收。</p>
+              <p>绑定后，微信公众号、小红书和抖音分享链接会自动排进Second Brain。电脑睡眠或关机后，开机将从上次位置继续接收。</p>
               {pairing?.state === 'error' ? <p className="weixin-error">{pairing.message}</p> : null}
               <button className="button primary" onClick={() => void pairWeixin()} disabled={weixinBusy}>
                 {weixinBusy ? <LoaderCircle className="spin" size={16} /> : <QrCode size={16} />}

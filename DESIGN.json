@@ -1,7 +1,7 @@
 {
   "schemaVersion": 2,
   "generatedAt": "2026-08-12T08:48:24+08:00",
-  "title": "Design System: 知迹",
+  "title": "Design System: Second Brain",
   "extensions": {
     "colorMeta": {
       "ink-strong": { "role": "neutral", "displayName": "浓墨", "canonical": "oklch(24% 0.018 156)", "tonalRamp": ["oklch(15% 0.018 156)", "oklch(24% 0.018 156)", "oklch(34% 0.016 156)", "oklch(46% 0.014 156)", "oklch(58% 0.012 156)", "oklch(70% 0.01 156)", "oklch(84% 0.008 156)", "oklch(95% 0.004 156)"] },
@@ -76,7 +76,7 @@
   ],
   "narrative": {
     "northStar": "安静的学习书桌",
-    "overview": "知迹不是一个以 AI 为中心的聊天壳，而是一张长期使用的个人学习书桌：纸张般温暖的底色承载原文，克制的墨绿只提示来源与行动，琥珀色只标记正在形成的记忆。AI 和旧知识待在原文两侧，不争夺中心；所有写入、合并与学习完成都由用户确认。",
+    "overview": "Second Brain不是一个以 AI 为中心的聊天壳，而是一张长期使用的个人学习书桌：纸张般温暖的底色承载原文，克制的墨绿只提示来源与行动，琥珀色只标记正在形成的记忆。AI 和旧知识待在原文两侧，不争夺中心；所有写入、合并与学习完成都由用户确认。",
     "keyCharacteristics": ["原文始终占据学习工作区的视觉中心。", "大块留白与细分隔线组织内容，容器不滥用卡片化。", "单一墨绿表达行动与可追溯性，琥珀色表达记忆。", "三栏学习区强调旧知识—原文—陪读 AI的稳定空间关系。", "状态变化简短、可撤销或需确认，并尊重 reduced motion。"],
     "rules": [
       { "name": "The Ten Percent Green Rule", "body": "溯源墨绿在单屏中的可见面积控制在约 10% 内；它的稀少让来源和主操作保持可信。", "section": "colors" },

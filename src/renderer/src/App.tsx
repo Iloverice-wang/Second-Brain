@@ -77,22 +77,22 @@ export default function App() {
         event.preventDefault()
         void window.zhiji.importFiles().then((results) => {
           if (results[0]) openSource(results[0].source)
-        })
+        }).catch(() => notify('未能导入所选文件', 'error'))
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [openSource])
+  }, [notify, openSource])
 
   useEffect(() => {
-    void window.zhiji.dashboard().then((data) => setInboxCount(data.inboxCount))
+    void window.zhiji.dashboard().then((data) => setInboxCount(data.inboxCount)).catch(() => {})
     return window.zhiji.onInboxChanged(setInboxCount)
   }, [])
 
   return (
     <div className="app-shell">
       <aside className="nav-rail" aria-label="主导航">
-        <button className="brand-mark" onClick={() => setRoute('home')} aria-label="知迹首页">
+        <button className="brand-mark" onClick={() => setRoute('home')} aria-label="Second Brain首页">
           <Brain size={21} strokeWidth={1.8} />
         </button>
         <nav>

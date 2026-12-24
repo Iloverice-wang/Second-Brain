@@ -1,0 +1,21 @@
+.sb-auth{height:100dvh;overflow:auto;display:grid;align-content:start;gap:clamp(40px,12vh,108px);padding:clamp(20px,5vw,60px);background:var(--canvas)}
+.sb-auth header{display:flex;align-items:center;gap:12px;font-size:18px}
+.sb-auth header .brand-mark{display:grid;place-items:center;margin:0}
+.sb-auth section{width:min(100%,420px);margin:0 auto;padding:30px;border:1px solid var(--line);border-radius:var(--radius-md);background:var(--surface)}
+.sb-auth h1,.sb-account h2{margin:0;color:var(--ink-strong);font-size:25px}
+.sb-auth p{margin:8px 0 18px;color:var(--ink-muted)}
+.sb-auth form,.sb-account form{display:grid;gap:13px}
+.sb-auth label,.sb-account label{display:grid;gap:6px;font-weight:620}
+.sb-auth input,.sb-account input:not([type=checkbox]),.sb-account textarea{width:100%;border:1px solid var(--line-strong);border-radius:var(--radius-sm);padding:9px 11px;font:inherit;color:var(--ink);background:var(--surface-raised)}
+.sb-auth input:focus-visible,.sb-account :is(input,textarea,button,summary):focus-visible,.sb-user:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.sb-auth form button{justify-content:center}
+.sb-auth section>button{margin-top:16px}
+.sb-auth small,.sb-account p{color:var(--ink-muted)}
+.sb-auth p[role=alert]{color:var(--danger);margin:0}
+.sb-user{position:fixed;z-index:40;left:19px;bottom:78px;width:36px;height:36px;padding:0!important;display:grid!important;place-items:center}
+.sb-account{position:fixed;inset:auto auto 15px 80px;z-index:41;width:min(380px,calc(100vw - 94px));max-height:calc(100dvh - 30px);overflow:auto;background:var(--surface);border:1px solid var(--line);border-radius:var(--radius-lg);padding:20px;box-shadow:var(--shadow-float)}
+.sb-account-head{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--line);margin-bottom:15px;padding-bottom:9px;overflow-wrap:anywhere}
+.sb-account h2{font-size:18px}
+.sb-account summary{cursor:pointer;font-weight:650}
+.sb-account details label{margin-block:8px}
+.sb-account label.sb-check{display:flex;align-items:center}

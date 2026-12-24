@@ -23,3 +23,5 @@ native/bin/
 .idea/
 .vscode/
 course-results/
+dist-web/
+.second-brain-data/

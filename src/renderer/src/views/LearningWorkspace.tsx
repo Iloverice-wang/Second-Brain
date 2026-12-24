@@ -1563,7 +1563,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
       const denied = error instanceof DOMException && ['NotAllowedError', 'SecurityError'].includes(error.name)
       notify(
         denied
-          ? '需要麦克风权限，请在“系统设置 → 隐私与安全性 → 麦克风”中允许知迹。'
+          ? '需要麦克风权限，请在“系统设置 → 隐私与安全性 → 麦克风”中允许Second Brain。'
           : errorMessage(error),
         'error'
       )
