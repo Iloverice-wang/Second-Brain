@@ -4,6 +4,7 @@ import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
 import { toKnowledgeMarkdown } from '../../../shared/knowledge-body'
 import { parseKnowledgeImageUrl } from '../../../shared/knowledge-media'
+import { sourceAssetTransport } from '../asset-transport'
 
 interface Props {
   body: string
@@ -15,7 +16,7 @@ function KnowledgeImage({ src = '', alt = '', title }: { src?: string; alt?: str
   if (!crop) {
     return (
       <figure className="knowledge-figure">
-        <img src={assetUrl} alt={alt} title={title} loading="lazy" />
+        <img src={sourceAssetTransport(assetUrl)} alt={alt} title={title} loading="lazy" />
         {alt ? <figcaption>{alt}</figcaption> : null}
       </figure>
     )
@@ -24,7 +25,7 @@ function KnowledgeImage({ src = '', alt = '', title }: { src?: string; alt?: str
     <figure className="knowledge-figure cropped">
       <div className="knowledge-figure-crop" style={{ aspectRatio: `${crop.width} / ${crop.height}` }}>
         <img
-          src={assetUrl}
+          src={sourceAssetTransport(assetUrl)}
           alt={alt}
           title={title}
           loading="lazy"

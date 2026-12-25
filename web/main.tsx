@@ -126,4 +126,5 @@ function Root(){
     await request('logout',{});document.documentElement.style.removeProperty('zoom');setError('');setUser(null)
   }}/>
 }
+document.documentElement.dataset.secondBrainWeb = 'true'
 createRoot(document.getElementById('root')!).render(<Root/>)

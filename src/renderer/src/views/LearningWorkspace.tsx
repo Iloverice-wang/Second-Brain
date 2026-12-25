@@ -58,6 +58,7 @@ import { errorMessage, formatDate, highlightKnowledgeTerms, platformLabel } from
 import { KnowledgeBodyView } from '../components/KnowledgeBodyView'
 import { AssistantMarkdown } from '../components/AssistantMarkdown'
 import { appendSpeechTranscript, encodeMonoWav } from '../speech-input'
+import { isWebWorkspace, sourceAssetTransport } from '../asset-transport'
 
 interface Props {
   sourceId: string
@@ -847,7 +848,7 @@ function PaperVisualFigure({
       </button>
       <div className="paper-visual-crop" style={{ aspectRatio: `${crop.width} / ${crop.height}` }}>
         <img
-          src={`zhiji-asset://source/${sourceId}/${asset}?v=${layoutVersion}`}
+          src={sourceAssetTransport(`zhiji-asset://source/${sourceId}/${asset}?v=${layoutVersion}`)}
           alt={visual.label}
           crossOrigin="anonymous"
           onLoad={(event) => refineVisualCrop(event.currentTarget)}
@@ -1661,7 +1662,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
         ? 'reader'
         : detail.platform === 'paper'
           ? 'original'
-          : detail.kind === 'web' && detail.url
+          : detail.kind === 'web' && detail.url && !(isWebWorkspace() && detail.html)
             ? 'original'
             : 'reader'
     )
@@ -2843,7 +2844,7 @@ export function LearningWorkspace({ sourceId, initialQuote, onOpenCard, onBack, 
                         aria-label={`论文第 ${page.pageNumber} 页`}
                       >
                         <img
-                          src={`zhiji-asset://source/${source.id}/${page.imageAsset.split('/').map(encodeURIComponent).join('/')}?v=${paperReading.layoutVersion ?? 1}`}
+                          src={sourceAssetTransport(`zhiji-asset://source/${source.id}/${page.imageAsset.split('/').map(encodeURIComponent).join('/')}?v=${paperReading.layoutVersion ?? 1}`)}
                           alt=""
                         />
                         {(originalPaperBlocksByPage.get(page.pageNumber) ?? []).map((block) => (

@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { randomBytes, randomUUID, scrypt, createHash, timingSafeEqual } from 'node:crypto'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { resolve, join } from 'node:path'
+import { createReadStream, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
+import { resolve, join, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { ZhijiDatabase } from '../src/main/database'
 
@@ -76,7 +76,7 @@ function rpc(db: ZhijiDatabase, dir: string, name: string, args: any[]) {
       db.updateSource(source.id,{ textPath,archivedHtmlPath,content,html,status:'ready',excerpt:content.slice(0,200),wordCount:content.length })
       return { source: db.getSource(source.id) }
     }
-    case 'getPaperReading': return null
+    case 'getPaperReading': return db.getPaperReading(string(args[0],100))
     default: throw new RequestError(desktopOnly, 501)
   }
 }
@@ -120,6 +120,31 @@ export function createHandler(root:string, origin:URL, assets:string) {
       const session = /^[a-f0-9]{64}$/.test(token) ? hash(token) : ''
       const user = session ? accounts.prepare('SELECT u.id,u.username FROM sessions s JOIN users u ON s.user_id=u.id WHERE token=? AND expires>?').get(session,Date.now()) as Pick<Account,'id'|'username'> | undefined : undefined
       if (req.method==='GET' && path==='/api/session') return json(200,user ? {username:user.username} : null)
+      if (req.method==='GET' && path.startsWith('/api/assets/')) {
+        if (!user) throw new RequestError('请先登录。',401)
+        const parts=path.slice('/api/assets/'.length).split('/').map(decodeURIComponent)
+        const [sourceId,...files]=parts
+        if (!/^[a-f0-9-]{36}$/.test(sourceId) || !files.length || files.some(part=>!/^[-\w.]+$/.test(part)||part==='.'||part==='..')) throw new RequestError('找不到图片。',404)
+        const type:Record<string,string>={png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',webp:'image/webp',gif:'image/gif',avif:'image/avif'}
+        const contentType=type[files.at(-1)!.split('.').at(-1)!.toLowerCase()]
+        if (!contentType) throw new RequestError('找不到图片。',404)
+        const owner=join(root,'users',user.id,'sources')
+        let file:string,size:number
+        try {
+          const base=join(owner,sourceId)
+          file=realpathSync(join(base,...files))
+          if (!file.startsWith(base+sep)) throw Error('outside source')
+          const stat=statSync(file)
+          if (!stat.isFile()) throw Error('not a file')
+          size=stat.size
+        } catch { throw new RequestError('找不到图片。',404) }
+        res.writeHead(200,{'Content-Type':contentType,'Content-Length':size,'Cache-Control':'private, no-store'})
+        const stream=createReadStream(file)
+        stream.on('error',()=>res.destroy())
+        res.on('close',()=>stream.destroy())
+        stream.pipe(res)
+        return
+      }
       if (req.method!=='POST') throw new RequestError('不支持的方法。',405)
       const input = await body(req)
       if (path==='/api/login' || path==='/api/register') {
