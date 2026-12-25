@@ -91,6 +91,7 @@ export function createHandler(root:string, origin:URL, assets:string) {
   const duration = 7 * 24 * 60 * 60
   const attempts = new Map<string,{count:number;until:number}>()
   let hashing = 0
+  const registrationAllowed = process.env.SECOND_BRAIN_REGISTRATION !== 'closed'
   return async (req:IncomingMessage,res:ServerResponse) => {
     res.setHeader('X-Content-Type-Options','nosniff')
     res.setHeader('Referrer-Policy','no-referrer')
@@ -101,6 +102,10 @@ export function createHandler(root:string, origin:URL, assets:string) {
     }
     try {
       const path = new URL(req.url || '/', origin).pathname
+      if (req.method === 'GET' && path === '/healthz') {
+        accounts.prepare('SELECT 1').get()
+        return json(200, {ok:true})
+      }
       if (!path.startsWith('/api/')) {
         if (req.method !== 'GET') throw new RequestError('不支持的方法。',405)
         const file = path === '/' || path === '/index.html' ? 'index.html' : path.slice(1)
@@ -118,6 +123,7 @@ export function createHandler(root:string, origin:URL, assets:string) {
       if (req.method!=='POST') throw new RequestError('不支持的方法。',405)
       const input = await body(req)
       if (path==='/api/login' || path==='/api/register') {
+        if (path==='/api/register' && !registrationAllowed) throw new RequestError('当前仅开放试用账号，注册暂未开放。',403)
         const username=string(input.username,40).trim().toLowerCase(), password=string(input.password,128)
         if (!/^[a-z0-9][a-z0-9_.-]{2,39}$/.test(username) || password.length<12) throw new RequestError('用户名使用 3–40 位英文字母、数字或 ._-；密码至少 12 位。')
         const now=Date.now()
