@@ -8,15 +8,8 @@
 <p align="center">本地优先的桌面学习工作台 · Windows / macOS</p>
 <p align="center">
   <a href="#快速开始">快速开始</a> ·
-  <a href="#界面预览">界面预览</a> ·
   <a href="#数据与隐私">数据与隐私</a>
 </p>
-
-## 界面预览
-
-![Second Brain 三栏阅读工作台：左侧是论文信息和相关旧知识，中间是论文正文与图表，右侧是 AI 问答](docs/evidence/course-paper.png)
-
-*阅读工作台：左边回看相关旧知识，中间专心读论文，右边可以选中原文向 AI 提问。截图使用示例论文。*
 
 ## 它能帮你做什么
 
