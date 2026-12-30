@@ -1,6 +1,8 @@
-# 知迹
+# Second Brain
 
-知迹是一款面向 macOS 和 Windows 的本地第二大脑：把微信公众号、网页、图片、PDF 等临时接触到的知识放进一个稳定的学习现场，原文居中、旧知识在左、陪读 AI 在右。AI 只提出解释和知识卡草稿，用户确认后才会写入长期记忆。
+Second Brain 是一款本地优先的 Windows 和 macOS 桌面应用。把网页、手机分享链接和论文收进待学习列表，阅读时找回相关旧知，把想留下的内容整理成可追溯的知识卡，再通过知识网络和每日复习持续使用。
+
+**想先动手试试？** 从下面的「本地运行」启动应用，或打开「课程版」体验自带的示例知识库。课程示例不需要模型密钥或微信绑定。此仓库提供源码；可直接下载的桌面包与演示视频以 [Releases](https://github.com/Iloverice-wang/Second-Brain/releases) 实际发布的资产为准。
 
 ## 课程版
 
@@ -30,17 +32,18 @@
 
 ### Windows
 
-使用 Node.js 24 和 pnpm，在项目目录运行：
+使用 Node.js 24 和 pnpm 11.25，在项目目录运行：
 
 ```powershell
-pnpm install
+pnpm install --frozen-lockfile
+node node_modules/electron/install.js
 pnpm dev
 ```
 
 Windows 使用系统 OCR 和简体中文语音识别组件，可在 Windows 设置的语言选项中安装对应语言包。
 构建后可运行 `pnpm start`。使用 `pnpm dist:win` 生成安装程序和便携版，或使用 `pnpm pack:win` 生成可直接启动的 Windows 应用目录。
 
-知迹默认选择 GPT-6.2 Sol。设置页通过已登录的本机 Codex 同步实际可用的模型，可手动刷新。真实连接和多轮对话测试使用独立资料库及合成文本，需要联网并消耗少量账号额度。
+如果使用本机 Codex，设置页可以同步实际可用的模型。运行真实连接测试需要单独登录、联网，并可能消耗账号额度；普通本地体验无需运行这项测试。
 
 ```powershell
 pnpm typecheck
@@ -52,10 +55,11 @@ pnpm exec playwright test tests/e2e/codex-live.spec.ts
 
 ### macOS
 
-环境：Apple Silicon Mac、Node.js 24（含 node:sqlite）、pnpm、Xcode Command Line Tools。
+环境：Apple Silicon Mac、Node.js 24（含 node:sqlite）、pnpm 11.25、Xcode Command Line Tools。
 
 ```bash
-pnpm install
+pnpm install --frozen-lockfile
+node node_modules/electron/install.js
 pnpm native:icon
 pnpm native:ocr
 pnpm native:speech
@@ -64,7 +68,7 @@ pnpm dev
 
 第一次使用时进入“设置”，选本机已登录的 Codex，或在 API 页填写兼容服务的地址和模型名。本机服务可填写如 `http://127.0.0.1:1234/v1`（使用你自己的实际端口、路径和模型名），无需云端密钥。云端兼容服务要求 HTTPS 和 API Key。
 
-若要从手机投递链接，进入“设置 → 微信投递箱”，点击“获取绑定二维码”，用手机微信扫码并确认。绑定后知迹会注册为 macOS 登录项；关闭窗口不会停止收件，点击 Dock 中的知迹可重新打开界面。
+若要从手机投递链接，进入“设置 → 微信投递箱”，点击“获取绑定二维码”，用手机微信扫码并确认。绑定后应用会注册为 macOS 登录项；关闭窗口不会停止收件，点击 Dock 图标可重新打开界面。
 
 ## 验证与打包
 
@@ -84,7 +88,7 @@ pnpm build
 pnpm pack:development
 ```
 
-开发版产物位于 `dist-development/`，应安装为「知迹开发版.app」。它使用独立的 Bundle ID 和 `zhiji-development` 用户数据目录，可与「知迹.app」同时运行。后续验证新功能时只替换开发版。
+开发版产物位于 `dist-development/`。它使用独立的 Bundle ID 和 `zhiji-development` 用户数据目录。正式版保留原有数据目录；测试新构建时请使用开发版，避免影响日常知识库。
 
 ## 数据与隐私
 
@@ -103,7 +107,7 @@ pnpm pack:development
 - WeiXinClawbot 使用微信 iLink 的持久化同步游标恢复正常睡眠和关机期间的消息；服务端没有公开承诺无限期留存，因此不保证数月离线后的全部历史仍可续取。
 - 搜索是本地 SQLite FTS5 全文检索，会同时覆盖标题、别名、知识正文与来源正文；暂未下载大型本地向量模型。
 - 论文搜索只下载公开可访问的 PDF，不绕过登录、订阅或付费墙；暂不支持为纯扫描 PDF 自动生成全文 OCR。中文 PDF 会完整保留原页并覆盖识别出的正文区域，因此复杂装饰、非标准文字层或正文与图表严重重叠的论文仍可能需要人工核对。
-- 当前安装包仅生成 Apple Silicon 版本，未做 App Store 沙盒和 Apple 公证。
+- 当前 macOS 打包目标为 Apple Silicon，未做 Apple 公证；Windows 构建和测试需分别验证，不以 macOS 结果代替。
 
 ## 技术结构
 
@@ -118,4 +122,4 @@ pnpm pack:development
 
 ## 状态
 
-这是个人优先、私有开发的 `0.1.0`。在隐私、导入稳定性、迁移与签名体系进一步完善前，不建议公开分发。
+当前版本为 `0.1.0`。站点导入受各平台页面结构及访问限制影响；未连接 AI 时仍可使用本地资料、示例知识卡、知识网络与复习。公开分发与授权以正式发布说明和仓库许可证为准。
